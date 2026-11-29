@@ -34,8 +34,14 @@ VIDEO_SEG           EQU 0A000h  ; VGA graphics memory segment
 FB_PARAGRAPHS       EQU 0FA0h   ; 64000 bytes / 16 = 4000 paragraphs
 FB_WORDS            EQU 32000   ; 64000 bytes / 2 (for REP STOSW / MOVSW)
 
+START_LIVES         EQU 3     
+CONTENT_COIN        EQU 0           ; block gives a coin  (question block)
+CONTENT_MUSHROOM    EQU 1           ; block will give a mushroom (question block)
+
 ; --- level geometry (Section 5.3, Appendix A.4) -----------------------------
 LEVEL_COLS          EQU 60                  ; level width in tiles
+ENEMY_COUNT         EQU 3                   ; number of Goombas in this demo
+QUESTION_COUNT      EQU 2                   ; question block counts
 LEVEL_WIDTH_PX      EQU LEVEL_COLS*TILE_SIZE    ; 960 pixels
 CAMERA_MAX          EQU LEVEL_WIDTH_PX-SCREEN_W ; 640 = last camera position
 CAMERA_FOLLOW_X     EQU 160                 ; camera starts following here
@@ -43,6 +49,16 @@ MARIO_MAX_X         EQU LEVEL_WIDTH_PX-TILE_SIZE ; 944 = right end of level
 GROUND_TOP          EQU 160                 ; y of ground row 10 = Mario's feet
 START_X             EQU 32                  ; start position (worked example)
 PIT_Y               EQU 192                 ; sprite top at/below this = pit
+
+BRICK_COUNT         EQU 5
+
+PIPE_COUNT          EQU 2
+PIPE_WIDTH          EQU 32
+PIPE_TOP_WIDTH      EQU 40
+PIPE_TOP_HEIGHT     EQU 8
+
+FLAG_X              EQU 928
+FLAG_Y              EQU 48
 
 ; --- hero hit-box probes (hit-box is ~12 px wide, centred in the 16 px box) -
 FOOT_PROBE_LEFT     EQU 2
@@ -57,7 +73,7 @@ SC_LSHIFT           EQU 2Ah
 SC_P                EQU 19h
 SC_S                EQU 1Fh     ; test key: toggle form
 SC_H                EQU 23h     ; test key: hurt
-
+SC_ENTER            EQU 1Ch
 ; --- physics, 8.8 fixed point, ~30 frames/s (Appendix A.5) ------------------
 WALK_ACCEL          EQU 0020h   ;  0.125 px/frame^2  direction key held
 FRICTION            EQU 0010h   ;  0.0625            no direction key
@@ -96,7 +112,10 @@ C_BROWN             EQU 5       ; hair, moustache, boots
 C_YELLOW            EQU 6       ; dungaree buttons
 C_GRASS             EQU 7
 C_DIRT              EQU 8
-PALETTE_COUNT       EQU 9
+C_WHITE             EQU 9
+C_LGREEN            EQU 10
+
+PALETTE_COUNT       EQU 11
 
 ; --- single-letter names used ONLY to draw the sprite bitmaps ---------------
 _                   EQU C_BLACK     ; transparent pixel (never drawn)
@@ -132,6 +151,13 @@ start:
         call    InstallTimer            ; Module 8: take over INT 08h, 30 Hz
         call    SetVideoMode13          ; Module 2: Mode 13h + palette
         call    PlayerReset             ; hero at start position, camera 0
+        call    EnemyInit                ; place the Goombas in the level
+        call    QuestionBlockInit       
+
+        mov word [time_left],200          ;game timer 200 start at the start
+        mov byte [time_tick],0
+        mov byte [level_complete],0
+
         mov     ax,[tick_count]         ; remember the current tick so the
         mov     [last_tick],ax          ; first frame waits for a NEW tick
 
@@ -178,24 +204,52 @@ main_loop:
         call    KeyPressedOnce
         test    al,al
         jz      .h_done
-        cmp     byte [form],0
-        je      .h_done                 ; Small + hurt = death (not built here)
-        mov     byte [form],0
-        mov     byte [hp],1
+        call    PlayerHurt
+        
         mov     byte [invuln_timer],INVULN_FRAMES
 .h_done:
         ; ---- Module 9 + 6: update the hero, then the camera -----------------
         call    PlayerApplyGravity      ; vel_y += gravity (capped)
         call    PlayerHandleInput       ; keys -> vel_x, jump, variable jump
         call    PlayerMoveX             ; x += vel_x, level-end clamp
+
+        call CheckFlag
+        cmp byte [level_complete],1
+        je .show_complete
+
+        call    PipeSideCollision
         call    PlayerMoveY             ; y += vel_y, landing, pit
+        ;;  pipe vertical collision call is from inside PlayerMoveY function above
+        call    PipeVerticalCollision
+        call    QuestionBlockUpdate 
+        call    BrickBlockCollision
+        call    CoinUpdate
+        call    MushroomUpdate
         call    CameraUpdate            ; Section 5.3 camera rule + left wall
-        call    PlayerUpdateTimers      ; invulnerability + run animation
+        call    PlayerUpdateTimers      ; invulnerability + run animation    (this is for fps )
+        
+        call UpdateLevelTime         ; this one is given play time
+        call    EnemyUpdate             ; move enemies and test Mario collisions
+       
+        jmp     .skip_update
+
+.show_complete:
+        call LevelCompleteScreen
+        call RestartGame
+
 .skip_update:
         ; ---- Module 5: draw everything off-screen, then copy once -----------
         call    ClearFrame
         call    DrawGround
+        call    DrawFlag
+        call    PipeDraw
+        call    BrickBlockDraw
+        call    QuestionBlockDraw
+        call    CoinDraw
+        call    MushroomDraw
+        call    EnemyDraw
         call    DrawPlayer
+        call    DrawLives
         call    PresentFrame
         jmp     main_loop
 
@@ -600,6 +654,178 @@ FillRect:
         pop     bp
         ret     10
 
+; ----------------------------------------------------------------------------
+;  GameOverScreen  -  black screen, red frame, results; waits for ENTER
+;  Input   : score_value, coin_count, time_left
+;  Output  : screen        Changes : none (registers preserved)
+;  Notes   : Esc still quits the program while this screen is shown.
+; ----------------------------------------------------------------------------
+GameOverScreen:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        push    es
+
+        mov     es,[fb_seg]             ; whole buffer black
+        xor     di,di
+        xor     ax,ax
+        mov     cx,FB_WORDS
+        rep     stosw
+
+        push    word 40                 ; red frame, 2 px thick
+        push    word 24
+        push    word 240
+        push    word 2
+        push    word C_RED
+        call    FillRect
+        push    word 40
+        push    word 174
+        push    word 240
+        push    word 2
+        push    word C_RED
+        call    FillRect
+        push    word 40
+        push    word 24
+        push    word 2
+        push    word 152
+        push    word C_RED
+        call    FillRect
+        push    word 278
+        push    word 24
+        push    word 2
+        push    word 152
+        push    word C_RED
+        call    FillRect
+        call    PresentFrame            ; frame is on screen; text goes on top
+
+        mov     dh,6                    ; "G A M E   O V E R"
+        mov     dl,11
+        mov     bl,C_RED
+        mov     si,str_gameover
+        call    ShowText
+
+        mov     dh,10                   ; Final Score: 001250
+        mov     dl,10
+        mov     bl,C_WHITE
+        mov     si,str_score
+        call    ShowText
+        mov     ax,[score_value]
+        mov     cx,6                    ; 6 digits, zero padded
+        call    PrintNumber
+
+        mov     dh,13                   ; Coins: 12
+        mov     dl,11
+        mov     bl,C_YELLOW
+        mov     si,str_coins
+        call    ShowText
+        mov     ax,[coin_count]
+        mov     cx,2
+        call    PrintNumber
+
+        mov     dh,13                   ; Time: 000
+        mov     dl,22
+        mov     si,str_time
+        call    ShowText
+        mov     ax,[time_left]
+        mov     cx,3
+        call    PrintNumber
+
+        mov     dh,17                   ; Press ENTER for the title
+        mov     dl,7
+        mov     bl,C_LGREEN
+        mov     si,str_enter
+        call    ShowText
+
+.wait_enter:
+        hlt
+        cmp     byte [key_state+SC_ESC],0
+        je      .no_esc
+        jmp     exit_game               ; plain JMP has unlimited range
+.no_esc:
+        cmp     byte [key_state+SC_ENTER],0
+        je      .wait_enter
+
+.wait_release:                          ; wait until ENTER is let go, so the
+        hlt                             ; same press is not seen again later
+        cmp     byte [key_state+SC_ENTER],0
+        jne     .wait_release
+
+        pop     es
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
+
+; ---- text helpers (BIOS teletype in Mode 13h) -------------------------------
+; ShowText: DH = row, DL = column, BL = colour, SI = zero-terminated string
+ShowText:
+        push    ax
+        push    bx
+        mov     ah,02h                  ; set cursor position
+        xor     bh,bh                   ; page 0 (DH, DL already set)
+        int     10h
+        pop     bx                      ; BL = colour again
+        pop     ax
+        ; falls through into PrintString
+
+; PrintString: SI = string, BL = colour
+PrintString:
+        push    ax
+        push    si
+.next:
+        lodsb
+        test    al,al
+        jz      .done
+        call    PrintChar
+        jmp     .next
+.done:
+        pop     si
+        pop     ax
+        ret
+
+; PrintChar: AL = character, BL = colour
+PrintChar:
+        push    ax
+        push    bx
+        mov     ah,0Eh
+        xor     bh,bh
+        int     10h
+        pop     bx
+        pop     ax
+        ret
+
+; PrintNumber: AX = value, CX = number of digits (zero padded), BL = colour
+PrintNumber:
+        push    ax
+        push    cx
+        push    dx
+        push    si
+        push    di
+        mov     si,10
+        mov     di,cx                   ; remember the digit count
+.split:                                 ; push digits, least significant first
+        xor     dx,dx
+        div     si                      ; AX = AX/10, DX = remainder
+        push    dx
+        loop    .split
+        mov     cx,di
+.show:                                  ; pop them back: most significant first
+        pop     ax
+        add     al,'0'
+        call    PrintChar
+        loop    .show
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     ax
+        ret
 ; ============================================================================
 ;                       MODULE 4: SPRITE DRAWING
 ; ============================================================================
@@ -699,6 +925,8 @@ DrawSprite:
 ;                                           whole += sign_extend(vel_high) + carry
 ; ============================================================================
 
+
+
 ; ----------------------------------------------------------------------------
 ;  PlayerReset  -  new game / new life: start position, Small Mario, camera 0
 ;  Input / Output / Changes : none / hero variables / none
@@ -721,7 +949,72 @@ PlayerReset:
         mov     byte [run_frame],0
         mov     word [camera_x],0           ; camera back to 0 (Section 5.3)
         ret
+;--------------------------------------------------------------------------
+; -----------PlayerHurt: invulnerable = ignore; Super = shrink; Small = die
+;--------------------------------------------------------------------------
+PlayerHurt:
+        cmp     byte [invuln_timer],0
+        jne     .done
+        cmp     byte [form],0
+        je      .dead
+        mov     byte [form],0
+        mov     byte [hp],1
+        mov     byte [invuln_timer],INVULN_FRAMES
+        ret
+.dead:
+        call    PlayerDie
+.done:
+        ret
+;-----------------------------------------------------------------------------
+; ----------------------------------------------------------------------------
+;  PlayerDie  -  one life lost. Lives left: respawn. None left: Game Over.
+;  Called by PlayerHurt (Small hit) and by the pit check.
+; ----------------------------------------------------------------------------
+;-----------------------------------------------------------------------------
+PlayerDie:
+        dec     byte [lives]
+        jz      .no_lives_left
+        call    DeathPause              ; short freeze so the death is visible
+        call    RespawnLevel
+        ret
+.no_lives_left:
+        call    GameOverScreen          ; shows the coins of the run that ended
+        call    RestartGame
+        ret
 
+; RespawnLevel: same life count, level starts again (coins are kept)
+RespawnLevel:
+        call    PlayerReset
+        call    EnemyInit
+        call    QuestionBlockInit
+        mov     word [time_left],200
+        mov     byte [time_tick],0
+        mov     byte [level_complete],0
+        ret
+
+; RestartGame: brand-new game after Game Over
+RestartGame:
+        mov     byte [lives],START_LIVES
+        mov     word [coin_count],0
+        mov     word [score_value],0
+        call    RespawnLevel
+        ret
+
+; DeathPause: freeze for 30 ticks (1 second) using the timer, not a delay loop
+DeathPause:
+        push    ax
+        push    cx
+        mov     cx,30
+        mov     ax,[tick_count]
+.wait:
+        hlt
+        cmp     ax,[tick_count]
+        je      .wait                   ; no new tick yet: sleep again
+        mov     ax,[tick_count]
+        loop    .wait
+        pop     cx
+        pop     ax
+        ret
 ; ----------------------------------------------------------------------------
 ;  PlayerApplyGravity  -  vel_y += GRAVITY, limited to MAX_FALL_SPEED
 ;  Input / Output / Changes : vel_y / vel_y / none
@@ -878,15 +1171,23 @@ PlayerMoveX:
         mov     al,ah
         cbw                             ; AX = sign-extended whole-pixel part
         adc     [x_int],ax              ; whole pixels + carry from fraction
+
         cmp     word [x_int],MARIO_MAX_X
-        jle     .done                   ; right end of the level (Section 5.2)
+        jle     .check_left             ; not past the right end
         mov     word [x_int],MARIO_MAX_X
         mov     byte [x_frac],0
         mov     word [vel_x],0
-.done:                                  ; (left edge is handled by CameraUpdate)
+        jmp     .done
+
+.check_left:
+        cmp     word [x_int],0
+        jge     .done                   ; 0 or more: fine
+        mov     word [x_int],0
+        mov     byte [x_frac],0
+        mov     word [vel_x],0
+.done:
         pop     ax
         ret
-
 ; ----------------------------------------------------------------------------
 ;  PlayerMoveY  -  y += vel_y, land on the ground, detect the pit
 ;  y is the position of the FEET. Landing is only allowed when Mario is falling
@@ -898,6 +1199,10 @@ PlayerMoveY:
         push    ax
         push    bx
         push    cx
+        mov     ax,[y_int]
+        mov     [player_prev_y],ax      ; remember feet before vertical movement
+        mov     ax,[vel_y]
+        mov     [player_prev_vy],ax     ; remember falling/rising direction
         mov     cx,[y_int]              ; CX = feet BEFORE the move
         mov     bx,[vel_y]
         add     [y_frac],bl
@@ -905,6 +1210,9 @@ PlayerMoveY:
         cbw
         adc     [y_int],ax
         mov     byte [on_ground],0      ; assume airborne until proven standing
+
+        ;;-----------pipe collision 
+        call    PipeVerticalCollision
 
         cmp     word [vel_y],0
         jl      .check_pit              ; rising: cannot land
@@ -928,7 +1236,7 @@ PlayerMoveY:
 .have_top:
         cmp     ax,PIT_Y
         jl      .done
-        call    PlayerReset             ; life lost (life counter comes later)
+        call    PlayerDie
 .done:
         pop     cx
         pop     bx
@@ -970,6 +1278,183 @@ FeetOnGround:
         pop     ax
         ret
 
+;--------------------------------------------
+;------------ level time 
+
+UpdateLevelTime:
+        inc     byte [time_tick]
+        cmp     byte [time_tick],30
+        jb      .done
+        mov     byte [time_tick],0
+        dec     word [time_left]
+        jnz     .done
+        call    PlayerDie               ; time is up: lose a life
+.done:
+        ret
+;------------------------------------------------------------
+;--------------------- Level Complete Screen ----------------
+;------------------------------------------------------------
+
+LevelCompleteScreen:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push es
+
+    ; Calculate time bonus = time_left * 50
+    mov ax,[time_left]
+    mov bx,50
+    mul bx
+    mov [time_bonus],ax
+
+    ; Add time bonus to score
+    add word [score_value],ax
+
+    ; Clear screen with dark background
+    mov es,[fb_seg]
+    xor di,di
+    mov ax,0101h
+    mov cx,FB_WORDS
+    rep stosw
+
+    ; Outer yellow frame
+    push word 20
+    push word 20
+    push word 280
+    push word 3
+    push word C_YELLOW
+    call FillRect
+
+    push word 20
+    push word 177
+    push word 280
+    push word 3
+    push word C_YELLOW
+    call FillRect
+
+    push word 20
+    push word 20
+    push word 3
+    push word 160
+    push word C_YELLOW
+    call FillRect
+
+    push word 297
+    push word 20
+    push word 3
+    push word 160
+    push word C_YELLOW
+    call FillRect
+
+    call PresentFrame
+
+    ; Heading
+    mov dh,3
+    mov dl,12
+    mov bl,C_YELLOW
+    mov si,str_level_complete
+    call ShowText
+
+    ; SCORE
+    mov dh,8
+    mov dl,7
+    mov bl,C_WHITE
+    mov si,str_score_label
+    call ShowText
+
+    mov ax,[score_value]
+    mov cx,6
+    call PrintNumber
+
+    ; COINS
+    mov dh,10
+    mov dl,7
+    mov bl,C_WHITE
+    mov si,str_coins_label
+    call ShowText
+
+    mov ax,[coin_count]
+    mov cx,2
+    call PrintNumber
+
+    ; TIME LEFT
+    mov dh,12
+    mov dl,7
+    mov bl,C_WHITE
+    mov si,str_time_left
+    call ShowText
+
+    mov ax,[time_left]
+    mov cx,3
+    call PrintNumber
+
+    ; x 50 =
+    mov dh,12
+    mov dl,22
+    mov bl,C_WHITE
+    mov si,str_time_multiplier
+    call ShowText
+
+    mov ax,[time_bonus]
+    mov cx,5
+    call PrintNumber
+
+    ; TIME BONUS
+    mov dh,14
+    mov dl,7
+    mov bl,C_WHITE
+    mov si,str_time_bonus
+    call ShowText
+
+    mov ax,[time_bonus]
+    mov cx,5
+    call PrintNumber
+
+    ; FINAL SCORE
+    mov dh,16
+    mov dl,7
+    mov bl,C_WHITE
+    mov si,str_final_score
+    call ShowText
+
+    mov ax,[score_value]
+    mov cx,6
+    call PrintNumber
+
+    ; ENTER message
+    mov dh,19
+    mov dl,10
+    mov bl,C_LGREEN
+    mov si,str_continue
+    call ShowText
+
+.wait_enter:
+    hlt
+    cmp byte [key_state+SC_ESC],0
+    je .check_enter
+    jmp exit_game
+
+.check_enter:
+    cmp byte [key_state+SC_ENTER],0
+    je .wait_enter
+
+.wait_release:
+    hlt
+    cmp byte [key_state+SC_ENTER],0
+    jne .wait_release
+
+    pop es
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
 ; ----------------------------------------------------------------------------
 ;  CameraUpdate  -  Section 5.3 camera rule, once per frame after Mario moves
 ;    1. screen_x = world_x - camera_x
@@ -982,29 +1467,17 @@ FeetOnGround:
 CameraUpdate:
         push    ax
         mov     ax,[x_int]
-        sub     ax,[camera_x]           ; step 1: AX = screen x
-        cmp     ax,CAMERA_FOLLOW_X
-        jle     .left_wall              ; not past the middle: camera stays
-        mov     ax,[x_int]
-        sub     ax,CAMERA_FOLLOW_X      ; step 2: candidate camera position
+        sub     ax,CAMERA_FOLLOW_X      ; desired camera = world_x - 160
+        jns     .not_negative
+        xor     ax,ax                   ; never before the start of the level
+.not_negative:
         cmp     ax,CAMERA_MAX
-        jle     .not_past_end
-        mov     ax,CAMERA_MAX           ; step 3: stop at the end of the level
-.not_past_end:
-        cmp     ax,[camera_x]
-        jle     .left_wall              ; step 4: never scroll backwards
+        jle     .store
+        mov     ax,CAMERA_MAX           ; never past the end of the level
+.store:
         mov     [camera_x],ax
-.left_wall:                             ; step 5: invisible wall on the left
-        mov     ax,[camera_x]
-        cmp     [x_int],ax
-        jge     .done
-        mov     [x_int],ax
-        mov     byte [x_frac],0
-        mov     word [vel_x],0
-.done:
         pop     ax
         ret
-
 ; ----------------------------------------------------------------------------
 ;  PlayerUpdateTimers  -  invulnerability countdown and run-animation counter
 ;  Input / Output / Changes : invuln_timer, on_ground, vel_x /
@@ -1154,6 +1627,1098 @@ DrawGround:
         ret
 
 ; ============================================================================
+;                         ENEMY MODULE: GOOMBAS
+; ============================================================================
+; Each Goomba is 16x16 pixels and walks between a left and right patrol limit.
+; Mario defeats it by landing on its head while falling. Touching its side
+; hurts Mario: Super Mario shrinks; Small Mario is reset to the start.
+;
+; World coordinates are used here, just like x_int. EnemyDraw subtracts the
+; camera position before calling DrawSprite.
+
+EnemyInit:
+        mov     word [enemy_x],240
+        mov     word [enemy_x+2],480
+        mov     word [enemy_x+4],720
+        mov     word [enemy_left],210
+        mov     word [enemy_left+2],450
+        mov     word [enemy_left+4],690
+        mov     word [enemy_right],290
+        mov     word [enemy_right+2],510
+        mov     word [enemy_right+4],750
+        mov     byte [enemy_dir],1
+        mov     byte [enemy_dir+1],1
+        mov     byte [enemy_dir+2],1
+        mov     byte [enemy_active],1
+        mov     byte [enemy_active+1],1
+        mov     byte [enemy_active+2],1
+        mov     byte [enemy_anim],0
+        mov     byte [enemy_anim+1],0
+        mov     byte [enemy_anim+2],0
+        ret
+
+; ----------------------------------------------------------------------------
+; EnemyUpdate - move each active Goomba and check contact with Mario
+; Runs once per game frame. A Goomba moves one pixel every two frames.
+; ----------------------------------------------------------------------------
+EnemyUpdate:
+        push    ax
+        push    bx
+        push    dx
+        push    si
+        xor     si,si                   ; word-array offset: 0, 2, 4
+        xor     bx,bx                   ; byte-array index: 0, 1, 2
+.loop:
+        cmp     byte [enemy_active+bx],0
+        je      .next_enemy
+
+        ; ---- slow the enemy down: move once every two frames ---------------
+        inc     byte [enemy_anim+bx]
+        cmp     byte [enemy_anim+bx],2
+        jb      .check_collision
+        mov     byte [enemy_anim+bx],0
+        cmp     byte [enemy_dir+bx],0
+        je      .move_left
+
+        ; Direction 1 = right
+        inc     word [enemy_x+si]
+        mov     ax,[enemy_x+si]
+        cmp     ax,[enemy_right+si]
+        jb      .check_collision
+        mov     byte [enemy_dir+bx],0
+        jmp     .check_collision
+
+.move_left:
+        dec     word [enemy_x+si]
+        mov     ax,[enemy_x+si]
+        cmp     ax,[enemy_left+si]
+        ja      .check_collision
+        mov     byte [enemy_dir+bx],1
+
+.check_collision:
+        ; Horizontal overlap: Mario's 16-pixel box vs Goomba's 16-pixel box.
+        mov     ax,[x_int]
+        add     ax,14
+        cmp     ax,[enemy_x+si]
+        jle     .next_enemy            ; Mario is completely to the left
+        mov     ax,[enemy_x+si]
+        add     ax,14
+        cmp     [x_int],ax
+        jge     .next_enemy            ; Mario is completely to the right
+
+        ; Vertical overlap. Goomba occupies y=144..159 (feet at 160).
+        mov     ax,[y_int]
+        cmp     ax,GROUND_TOP-TILE_SIZE
+        jle     .next_enemy            ; Mario's feet are above its head
+        mov     ax,[y_int]
+        cmp     byte [form],0
+        je      .small_height
+        sub     ax,TILE_SIZE*2         ; Super Mario is 32 pixels tall
+        jmp     .height_ready
+.small_height:
+        sub     ax,TILE_SIZE           ; Small Mario is 16 pixels tall
+.height_ready:
+        cmp     ax,GROUND_TOP
+        jge     .next_enemy            ; Mario's head is below the Goomba
+
+        ; ---- stomp test ----------------------------------------------------
+        ; Save the player's previous feet Y and vertical speed in PlayerMoveY.
+        ; This still works when the floor routine sets vel_y to zero on landing.
+        cmp     word [player_prev_vy],0
+        jle     .side_contact
+        cmp     word [player_prev_y],GROUND_TOP-TILE_SIZE
+        jg      .side_contact
+        cmp     word [y_int],GROUND_TOP-TILE_SIZE
+        jl      .side_contact
+
+        ; Mario landed on top: remove this Goomba and bounce Mario upward.
+        mov     byte [enemy_active+bx],0
+        mov     word [vel_y],JUMP_START_SPEED
+        mov     byte [on_ground],0
+        inc     byte [stomp_chain]
+        jmp     .next_enemy
+
+.side_contact:
+        call    PlayerHurt
+
+.next_enemy:
+        add     si,2
+        inc     bx
+        cmp     bx,ENEMY_COUNT
+        jb      .loop
+
+        pop     si
+        pop     dx
+        pop     bx
+        pop     ax
+        ret
+
+; ----------------------------------------------------------------------------
+; EnemyDraw - draw every active Goomba at its camera-adjusted screen position
+; ----------------------------------------------------------------------------
+EnemyDraw:
+        push    ax
+        push    bx
+        push    si
+        xor     si,si
+        xor     bx,bx
+.loop:
+        cmp     byte [enemy_active+bx],0
+        je      .next_enemy
+        mov     ax,[enemy_x+si]
+        sub     ax,[camera_x]           ; screen x = world x - camera x
+        push    ax
+        push    word GROUND_TOP-TILE_SIZE
+        push    word spr_goomba
+        push    word 0                  ; no mirroring / hiding / tall flag
+        call    DrawSprite
+.next_enemy:
+        add     si,2
+        inc     bx
+        cmp     bx,ENEMY_COUNT
+        jb      .loop
+        pop     si
+        pop     bx
+        pop     ax
+        ret
+
+;-----------------------------------------------------------------------------
+;   Question Block initialization
+;-----------------------------------------------------------------------------
+QuestionBlockInit:
+    mov word [question_x],200
+    mov word [question_x+2],350
+
+    mov word [question_y],96
+    mov word [question_y+2],96
+
+    mov byte [question_used],0
+    mov byte [question_used+1],0
+    
+    mov byte [question_content],CONTENT_COIN
+    mov byte [question_content+1],CONTENT_MUSHROOM
+    
+    mov byte [mushroom_active],0
+    
+    mov byte [coin_active],0
+    mov byte [coin_timer],0
+
+    ret
+
+;-----------------------------------------------------------------------------
+;   Question Block Update
+;-----------------------------------------------------------------------------
+QuestionBlockUpdate:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    xor si,si
+    xor bx,bx
+
+.loop:
+    cmp byte [question_used+bx],1
+    je .next
+
+    ; Check whether Mario is moving upward
+    cmp word [player_prev_vy],0
+    jge .next
+
+    ; Check horizontal overlap
+    mov ax,[x_int]
+    add ax,14
+    cmp ax,[question_x+si]
+    jl .next
+
+    mov ax,[question_x+si]
+    add ax,15
+    cmp [x_int],ax
+    jg .next
+
+    ; Find Mario's height
+    mov dx,TILE_SIZE
+    cmp byte [form],0
+    je .height_ready
+    mov dx,TILE_SIZE*2
+
+.height_ready:
+    ; Find the bottom of the block
+    mov ax,[question_y+si]
+    add ax,TILE_SIZE
+    mov cx,ax
+
+    ; Previous head position must be at or below block bottom
+    mov ax,[player_prev_y]
+    sub ax,dx
+    cmp ax,cx
+    jl .next
+
+    ; Current head must have reached or crossed block bottom
+    mov ax,[y_int]
+    sub ax,dx
+    cmp ax,cx
+    jg .next
+
+    ; Collision detected: stop Mario at the block
+    mov ax,cx
+    add ax,dx
+    mov [y_int],ax
+    mov byte [y_frac],0
+    mov word [vel_y],0
+
+    ; Mark this block as used
+    mov byte [question_used+bx],1
+
+    ;-------- Give the content of this block---------
+
+    cmp byte [question_content+bx],CONTENT_COIN
+    jne .check_mushroom
+
+    ; Increase coin count
+    inc word [coin_count]
+
+    ; Increase score
+    add word [score_value],200
+
+    ; Spawn coin above the Question Block
+    mov ax,[question_x+si]
+    mov [coin_x],ax
+
+    mov ax,[question_y+si]
+    sub ax,TILE_SIZE
+    mov [coin_y],ax
+
+    mov byte [coin_active],1
+    mov byte [coin_timer],20
+
+    jmp .next
+
+.check_mushroom:
+    cmp byte [question_content+bx],CONTENT_MUSHROOM
+    jne .next
+
+    ; Do not spawn another mushroom if one already exists
+    cmp byte [mushroom_active],1
+    je .next
+
+    ; Spawn mushroom at the position of this Question Block
+    mov ax,[question_x+si]
+    mov [mushroom_x],ax
+
+    mov ax,[question_y+si]
+    sub ax,TILE_SIZE
+    mov [mushroom_y],ax
+
+    mov byte [mushroom_active],1
+    mov byte [mushroom_falling],1
+    mov byte [mushroom_dir],1
+
+.next:
+    add si,2
+    inc bx
+    cmp bx,QUESTION_COUNT
+    jb .loop
+
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+;-----------------------------------------------------------------------------
+;   Question Block draw
+;-----------------------------------------------------------------------------
+QuestionBlockDraw:
+    push ax
+    push bx
+    push dx
+    push si
+
+    xor si,si
+    xor bx,bx
+
+.loop:
+    mov ax,[question_x+si]
+    sub ax,[camera_x]
+
+    push ax
+    push word [question_y+si]
+
+    cmp byte [question_used+bx],0
+    jne .used
+
+    push word spr_question
+    jmp .draw
+
+.used:
+    push word spr_used
+
+.draw:
+    push word 0
+    call DrawSprite
+
+    add si,2
+    inc bx
+    cmp bx,QUESTION_COUNT
+    jb .loop
+
+    pop si
+    pop dx
+    pop bx
+    pop ax
+    ret
+
+;------------------------------------------------
+; MushroomUpdate
+;------------------------------------------------
+
+MushroomUpdate:
+    push ax
+    push bx
+    push dx
+
+    cmp byte [mushroom_active],0
+    je .done
+
+    ;--------------------------------
+    ; First make mushroom fall
+    ;--------------------------------
+
+    cmp byte [mushroom_falling],0
+    je .move_horizontal
+
+    mov ax,[mushroom_y]
+    add ax,2
+
+    cmp ax,GROUND_TOP-TILE_SIZE
+    jb .store_fall
+
+    ; Mushroom has reached the ground
+    mov ax,GROUND_TOP-TILE_SIZE
+    mov byte [mushroom_falling],0
+
+.store_fall:
+    mov [mushroom_y],ax
+    jmp .check_collision
+
+    ;--------------------------------
+    ; Move mushroom horizontally
+    ;--------------------------------
+
+.move_horizontal:
+
+    cmp byte [mushroom_dir],1
+    jne .move_left
+
+    ; Move right
+    inc word [mushroom_x]
+
+    mov ax,[mushroom_x]
+    cmp ax,MARIO_MAX_X
+    jb .check_collision
+
+    mov word [mushroom_x],MARIO_MAX_X
+    mov byte [mushroom_dir],0
+    jmp .check_collision
+
+.move_left:
+
+    cmp word [mushroom_x],0
+    je .turn_right
+
+    dec word [mushroom_x]
+    jmp .check_collision
+
+.turn_right:
+    mov byte [mushroom_dir],1
+
+    ;--------------------------------
+    ; Check collision with Mario
+    ;--------------------------------
+
+.check_collision:
+
+    ; Horizontal overlap
+    mov ax,[x_int]
+    add ax,14
+    cmp ax,[mushroom_x]
+    jl .done
+
+    mov ax,[mushroom_x]
+    add ax,15
+    cmp [x_int],ax
+    jg .done
+
+    ; Find Mario's height
+    mov dx,TILE_SIZE
+
+    cmp byte [form],0
+    je .height_ready
+
+    mov dx,TILE_SIZE*2
+
+.height_ready:
+
+    ; Mario's head position
+    mov ax,[y_int]
+    sub ax,dx
+
+    ; Mushroom's bottom position
+    mov bx,[mushroom_y]
+    add bx,TILE_SIZE
+
+    ; Check vertical overlap
+    cmp ax,bx
+    jge .done
+
+    mov bx,[mushroom_y]
+    cmp [y_int],bx
+    jle .done
+
+    ;--------------------------------
+    ; Mario collected the mushroom
+    ;--------------------------------
+
+    cmp byte [form],0
+    jne .already_super
+
+    ; Small Mario becomes Super Mario
+    mov byte [form],1
+    mov byte [hp],2
+    jmp .remove_mushroom
+
+.already_super:
+
+    ; Already Super: give bonus score
+    add word [score_value],1000
+
+.remove_mushroom:
+
+    mov byte [mushroom_active],0
+
+.done:
+    pop dx
+    pop bx
+    pop ax
+    ret
+
+
+;------------------------------------------------
+; MushroomDraw
+;------------------------------------------------
+
+MushroomDraw:
+    push ax
+
+    cmp byte [mushroom_active],0
+    je .done
+
+    ; Convert world X into screen X
+    mov ax,[mushroom_x]
+    sub ax,[camera_x]
+
+    push ax
+    push word [mushroom_y]
+    push word spr_mushroom
+    push word 0
+    call DrawSprite
+
+.done:
+    pop ax
+    ret
+
+;-----------------------------------------
+; Coin Update
+;-----------------------------------------
+
+CoinUpdate:
+    push ax
+
+    cmp byte [coin_active],0
+    je .done
+
+    ; Move coin upward
+    sub word [coin_y],2
+
+    ; Reduce animation timer
+    dec byte [coin_timer]
+
+    ; Remove coin when timer reaches zero
+    cmp byte [coin_timer],0
+    jne .done
+
+    mov byte [coin_active],0
+
+.done:
+    pop ax
+    ret
+
+;-----------------------------------------
+; Coin Draw
+;-----------------------------------------
+
+CoinDraw:
+    push ax
+
+    cmp byte [coin_active],0
+    je .done
+
+    mov ax,[coin_x]
+    sub ax,[camera_x]
+
+    push ax
+    push word [coin_y]
+    push word spr_coin
+    push word 0
+    call DrawSprite
+
+.done:
+    pop ax
+    ret
+
+;---------------------------------------------------
+;----------- Brick Block----------------------------
+;---------------------------------------------------
+
+BrickBlockCollision:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    xor si,si
+    xor bx,bx
+
+.loop:
+    ; Check horizontal collision
+    mov ax,[x_int]
+    add ax,15
+    cmp ax,[brick_x+si]
+    jb .next
+
+    mov ax,[brick_x+si]
+    add ax,16
+    cmp [x_int],ax
+    jae .next
+
+    ; Find Mario's height
+    mov dx,TILE_SIZE
+    cmp byte [form],0
+    je .height_ready
+    mov dx,TILE_SIZE*2
+
+.height_ready:
+
+    ; =================================
+    ; Landing on top of brick
+    ; =================================
+
+    cmp word [player_prev_vy],0
+    jle .check_bottom
+
+    mov ax,[player_prev_y]
+    cmp ax,[brick_y+si]
+    ja .check_bottom
+
+    mov ax,[y_int]
+    cmp ax,[brick_y+si]
+    jb .check_bottom
+
+    ; Stop Mario on top
+    mov ax,[brick_y+si]
+    mov [y_int],ax
+    mov byte [y_frac],0
+    mov word [vel_y],0
+    mov byte [on_ground],1
+
+    jmp .done
+
+    ; =================================
+    ; Hitting brick from underneath
+    ; =================================
+
+.check_bottom:
+    cmp word [player_prev_vy],0
+    jge .next
+
+    ; Block bottom = brick Y + 16
+    mov cx,[brick_y+si]
+    add cx,16
+
+    ; Previous head position
+    mov ax,[player_prev_y]
+    sub ax,dx
+    cmp ax,cx
+    jb .next
+
+    ; Current head position
+    mov ax,[y_int]
+    sub ax,dx
+    cmp ax,cx
+    ja .next
+
+    ; Stop Mario below the brick
+    mov ax,cx
+    add ax,dx
+    mov [y_int],ax
+
+    mov byte [y_frac],0
+    mov word [vel_y],0
+
+    jmp .done
+
+.next:
+    add si,2
+    inc bx
+    cmp bx,BRICK_COUNT
+    jb .loop
+
+.done:
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+;----------------------------
+;   Brick block draw
+;---------------------------
+
+BrickBlockDraw:
+    push ax
+    push bx
+    push dx
+    push si
+
+    xor si,si
+    xor bx,bx
+
+.loop:
+    ; Calculate screen X
+    mov ax,[brick_x+si]
+    sub ax,[camera_x]
+    mov dx,ax
+
+    ; Outer brown border
+    push dx
+    push word [brick_y+si]
+    push word 16
+    push word 16
+    push word C_BROWN
+    call FillRect
+
+
+
+    ; Inner brick surface
+    mov ax,dx
+    inc ax
+    push ax
+
+    mov ax,[brick_y+si]
+    inc ax
+    push ax
+
+    push word 14
+    push word 14
+    push word C_DIRT
+    call FillRect
+
+    ; Horizontal mortar line
+    mov ax,dx
+    inc ax
+    push ax
+
+    mov ax,[brick_y+si]
+    add ax,8
+    push ax
+
+    push word 14
+    push word 1
+    push word C_BROWN
+    call FillRect
+
+    add si,2
+    inc bx
+    cmp bx,BRICK_COUNT
+    jb .loop
+
+    pop si
+    pop dx
+    pop bx
+    pop ax
+    ret
+
+;--------------------------------------------------------------------
+;--------------------------------------------------------------------
+;------------------- Pipe Collision ---------------------------------
+
+PipeSideCollision:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    ; Find Mario's height
+    mov dx,TILE_SIZE
+    cmp byte [form],0
+    je .height_ready
+    mov dx,TILE_SIZE*2
+
+.height_ready:
+    xor si,si
+    xor bx,bx
+
+.loop:
+    ; Check vertical overlap
+
+    mov ax,[y_int]
+    cmp ax,[pipe_y+si]
+    jbe .next
+
+    mov cx,[pipe_y+si]
+    add cx,[pipe_height+si]
+
+    mov ax,[y_int]
+    sub ax,dx
+    cmp ax,cx
+    jae .next
+
+    ; Check horizontal overlap
+
+    mov ax,[x_int]
+    add ax,16
+    cmp ax,[pipe_x+si]
+    jbe .next
+
+    mov ax,[pipe_x+si]
+    add ax,PIPE_WIDTH
+    cmp [x_int],ax
+    jae .next
+
+    ; Determine movement direction
+
+    cmp word [vel_x],0
+    jg .moving_right
+    jl .moving_left
+    jmp .next
+
+.moving_right:
+    mov ax,[pipe_x+si]
+    sub ax,16
+    mov [x_int],ax
+    jmp .stop
+
+.moving_left:
+    mov ax,[pipe_x+si]
+    add ax,PIPE_WIDTH
+    mov [x_int],ax
+
+.stop:
+    mov byte [x_frac],0
+    mov word [vel_x],0
+    jmp .done
+
+.next:
+    add si,2
+    inc bx
+    cmp bx,PIPE_COUNT
+    jb .loop
+
+.done:
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+;--------------------------------------------
+;    Vertical
+
+PipeVerticalCollision:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    mov dx,TILE_SIZE
+    cmp byte [form],0
+    je .height_ready
+    mov dx,TILE_SIZE*2
+
+.height_ready:
+    xor si,si
+    xor bx,bx
+
+.loop:
+    ; Check horizontal overlap
+
+    mov ax,[x_int]
+    add ax,15
+    cmp ax,[pipe_x+si]
+    jb .next
+
+    mov ax,[pipe_x+si]
+    add ax,PIPE_WIDTH
+    cmp [x_int],ax
+    jae .next
+
+    ; Calculate bottom of pipe
+
+    mov cx,[pipe_y+si]
+    add cx,[pipe_height+si]
+
+    ; =================================
+    ; Landing on top
+    ; =================================
+
+    cmp word [player_prev_vy],0
+    jle .check_bottom
+
+    mov ax,[player_prev_y]
+    cmp ax,[pipe_y+si]
+    ja .check_bottom
+
+    mov ax,[y_int]
+    cmp ax,[pipe_y+si]
+    jb .check_bottom
+
+    mov ax,[pipe_y+si]
+    mov [y_int],ax
+
+    mov byte [y_frac],0
+    mov word [vel_y],0
+    mov byte [on_ground],1
+
+    jmp .done
+
+    ; =================================
+    ; Hitting underside
+    ; =================================
+
+.check_bottom:
+    cmp word [player_prev_vy],0
+    jge .next
+
+    ; Previous head must be below pipe bottom
+
+    mov ax,[player_prev_y]
+    sub ax,dx
+    cmp ax,cx
+    jb .next
+
+    ; Current head must reach pipe bottom
+
+    mov ax,[y_int]
+    sub ax,dx
+    cmp ax,cx
+    ja .next
+
+    ; Stop Mario below the pipe
+
+    mov ax,cx
+    add ax,dx
+    mov [y_int],ax
+
+    mov byte [y_frac],0
+    mov word [vel_y],0
+
+    jmp .done
+
+.next:
+    add si,2
+    inc bx
+    cmp bx,PIPE_COUNT
+    jb .loop
+
+.done:
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+;-------------pipe Draw--------------
+
+PipeDraw:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    xor si,si
+    xor bx,bx
+
+.loop:
+    ; Screen X = world X - camera X
+
+    mov ax,[pipe_x+si]
+    sub ax,[camera_x]
+    mov dx,ax
+
+    ; Pipe body
+
+    push dx
+
+    mov ax,[pipe_y+si]
+    add ax,PIPE_TOP_HEIGHT
+    push ax
+
+    push word PIPE_WIDTH
+
+    mov ax,[pipe_height+si]
+    sub ax,PIPE_TOP_HEIGHT
+    push ax
+
+    push word C_GRASS
+    call FillRect
+
+    ; Lighter vertical highlight
+
+    mov ax,dx
+    add ax,5
+    push ax
+
+    mov ax,[pipe_y+si]
+    add ax,PIPE_TOP_HEIGHT
+    push ax
+
+    push word 5
+
+    mov ax,[pipe_height+si]
+    sub ax,PIPE_TOP_HEIGHT
+    push ax
+
+    push word C_LGREEN
+    call FillRect
+
+    ; Top rim
+
+    mov ax,dx
+    sub ax,4
+    push ax
+
+    push word [pipe_y+si]
+    push word PIPE_TOP_WIDTH
+    push word PIPE_TOP_HEIGHT
+    push word C_LGREEN
+    call FillRect
+
+    add si,2
+    inc bx
+    cmp bx,PIPE_COUNT
+    jb .loop
+
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+;----------------------------------------------------------
+
+;------------------ Flag Draw -----------------------------
+
+;----------------------------------------------------------
+
+DrawFlag:
+    push ax
+    push bx
+
+    mov ax,[flag_x]
+    sub ax,[camera_x]
+    mov bx,ax
+
+    ; Flag pole
+    push bx
+    push word FLAG_Y
+    push word 3
+    push word GROUND_TOP-FLAG_Y
+    push word C_WHITE
+    call FillRect
+
+    ; Flag
+    mov ax,bx
+    add ax,3
+    push ax
+    push word 52
+    push word 24
+    push word 16
+    push word C_RED
+    call FillRect
+
+    ; Flag bottom detail
+    mov ax,bx
+    add ax,3
+    push ax
+    push word 64
+    push word 16
+    push word 4
+    push word C_YELLOW
+    call FillRect
+
+    pop bx
+    pop ax
+    ret
+
+;------------------------
+;   check flag
+ 
+; CheckFlag: Mario touching the pole (or past it) completes the level
+CheckFlag:
+        cmp     word [x_int],FLAG_X-14  ; hit-box is ~14 px wide
+        jb      .done
+        mov     byte [level_complete],1
+.done:
+        ret
+
+; ----------------------------------------------------------------------------
+;  DrawLives  -  one small icon (red cap over skin face) per life, top left
+;  Input / Output / Changes : lives / frame buffer / none
+; ----------------------------------------------------------------------------
+DrawLives:
+    push ax
+    push bx
+    push cx
+
+    xor cx,cx
+    mov cl,[lives]
+
+    mov bx,5
+
+    or cx,cx
+    jnz .draw
+    jmp .done
+
+.draw:
+    push bx
+    push 5
+    push spr_heart
+    push 0
+    call DrawSprite
+
+    add bx,19
+
+    dec cx
+    jz .done
+    jmp near .draw
+
+.done:
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+
+; ============================================================================
 ;                                   DATA
 ; ============================================================================
 msg_no_memory   db  'Not enough free memory for the frame buffer.',13,10,'$'
@@ -1181,6 +2746,8 @@ x_int           dw  0                   ; world x, whole pixels (sprite left)
 x_frac          db  0                   ; world x, fraction (1/256 pixel)
 y_int           dw  0                   ; world y of the FEET, whole pixels
 y_frac          db  0
+player_prev_y   dw  0                   ; feet Y before the latest vertical move
+player_prev_vy  dw  0                   ; vertical speed before the latest move
 vel_x           dw  0                   ; 8.8 signed
 vel_y           dw  0                   ; 8.8 signed (negative = up)
 on_ground       db  1
@@ -1193,6 +2760,79 @@ last_dir        db  FACING_RIGHT        ; arrow pressed last (set by the ISR)
 anim_counter    db  0
 run_frame       db  0
 camera_x        dw  0
+
+lives           db  START_LIVES
+
+; ---- Goomba state: word arrays use offsets 0,2,4; byte arrays use 0,1,2 -
+enemy_x         dw  0,0,0               ; left edge in world pixels
+enemy_left      dw  0,0,0               ; left patrol limit
+enemy_right     dw  0,0,0               ; right patrol limit
+enemy_dir       db  0,0,0               ; 1 = right, 0 = left
+enemy_active    db  0,0,0               ; 1 = alive, 0 = defeated
+enemy_anim      db  0,0,0               ; frame counter for slower movement
+
+;-------------- Coin data
+coin_x       dw 0
+coin_y       dw 0
+coin_active  db 0
+coin_timer   db 0
+
+;----------------- Question Block data
+question_x      dw 0,0
+question_y      dw 0,0
+question_used   db 0,0
+question_content db 0,0             ; what each block holds
+
+;-------------Bricks can be used as floating bridges
+brick_x dw 400,416,432,448,464
+brick_y dw 96,96,96,96,96
+
+;------------- Mushroom data
+
+mushroom_x       dw 0
+mushroom_y       dw 0
+mushroom_active  db 0
+mushroom_falling db 0
+mushroom_dir     db 1
+
+;--------------Score, Coin and time
+score_value     dw  0
+coin_count      dw  0
+time_left       dw  0
+
+;--------------Pipe data
+pipe_x      dw 300,520
+pipe_y      dw 112,96
+pipe_height dw 48,64
+
+;------------------------Flag data
+flag_x          dw FLAG_X
+level_complete  db 0
+time_tick       db 0
+time_bonus      dw 0
+
+
+;-------------------------------
+;  level Complete Data
+;-------------------------------
+
+str_level_complete db 'LEVEL COMPLETE!',0
+str_score_label    db 'SCORE',0
+str_coins_label    db 'COINS       x ',0
+str_time_left      db 'TIME LEFT',0
+str_time_multiplier db 'x 50 = ',0
+str_time_bonus     db 'TIME BONUS  + ',0
+str_final_score    db 'FINAL SCORE',0
+str_continue       db 'Press ENTER to continue',0
+
+;------------------------------
+;    GAme over Screen Data
+
+str_gameover    db  'G A M E   O V E R',0
+str_score       db  'Final Score: ',0
+str_coins       db  'Coins: ',0
+str_time        db  'Time: ',0
+str_enter       db  'Press ENTER for the title',0
 
 ; ---- test level: one byte per tile column, 1 = ground, 0 = pit -------------
 foot_probe_offsets db FOOT_PROBE_LEFT, FOOT_PROBE_RIGHT
@@ -1212,6 +2852,133 @@ palette_table:
         db  63,54,17            ; 6 yellow  (252,216, 68)
         db   0,42, 0            ; 7 grass
         db  50,19, 3            ; 8 dirt
+        db  63,63,63            ; 9  white
+        db  38,58,38            ; 10 light green
+
+; ---- 16x16 Goomba bitmap: brown body, skin-coloured face/teeth ------------
+spr_goomba:
+        db 0,0,0,0,0,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,0,0,0,0,0,0
+        db 0,0,0,0,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,0,0,0,0,0
+        db 0,0,0,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,0,0,0,0
+        db 0,0,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,0,0,0
+        db 0,C_BROWN,C_BROWN,C_BROWN,C_SKIN,C_SKIN,C_BROWN,C_BROWN,C_BROWN,C_SKIN,C_SKIN,C_BROWN,C_BROWN,C_BROWN,0,0
+        db C_BROWN,C_BROWN,C_BROWN,C_SKIN,C_SKIN,C_SKIN,C_BROWN,C_BROWN,C_BROWN,C_SKIN,C_SKIN,C_SKIN,C_BROWN,C_BROWN,C_BROWN,0
+        db C_BROWN,C_BROWN,C_SKIN,C_SKIN,C_BROWN,C_SKIN,C_BROWN,C_BROWN,C_BROWN,C_SKIN,C_BROWN,C_SKIN,C_SKIN,C_BROWN,C_BROWN,0
+        db C_BROWN,C_BROWN,C_SKIN,C_SKIN,C_BROWN,C_SKIN,C_BROWN,C_BROWN,C_BROWN,C_SKIN,C_BROWN,C_SKIN,C_SKIN,C_BROWN,C_BROWN,0
+        db 0,C_BROWN,C_BROWN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_BROWN,C_BROWN,0,0
+        db 0,0,C_BROWN,C_BROWN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_BROWN,C_BROWN,0,0,0
+        db 0,0,0,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,0,0,0,0
+        db 0,0,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,0,0,0
+        db 0,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,0,0
+        db C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,C_BROWN,0
+        db C_BROWN,C_BROWN,C_BROWN,C_BROWN,0,0,0,0,0,0,0,0,C_BROWN,C_BROWN,C_BROWN,C_BROWN
+        db C_BROWN,C_BROWN,C_BROWN,0,0,0,0,0,0,0,0,0,0,C_BROWN,C_BROWN,C_BROWN
+
+;-----------------------------------------
+;           Heart
+;-----------------------------------------
+spr_heart:
+    db 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    db 0,0,0,0,2,2,2,0,0,2,2,2,0,0,0,0
+    db 0,0,0,2,2,2,2,2,2,2,2,2,2,0,0,0
+    db 0,0,2,2,2,2,2,2,2,2,2,2,2,2,0,0
+    db 0,2,2,2,2,2,2,2,2,2,2,2,2,2,2,0
+    db 0,2,2,2,2,2,2,2,2,2,2,2,2,2,2,0
+    db 0,2,2,2,2,2,2,2,2,2,2,2,2,2,2,0
+    db 0,0,2,2,2,2,2,2,2,2,2,2,2,2,0,0
+    db 0,0,0,2,2,2,2,2,2,2,2,2,2,0,0,0
+    db 0,0,0,0,2,2,2,2,2,2,2,2,0,0,0,0
+    db 0,0,0,0,0,2,2,2,2,2,2,0,0,0,0,0
+    db 0,0,0,0,0,0,2,2,2,2,0,0,0,0,0,0
+    db 0,0,0,0,0,0,0,2,2,0,0,0,0,0,0,0
+    db 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    db 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    db 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+
+
+;--------------------------------
+; 16x16 Mushroom sprite
+;--------------------------------
+
+spr_mushroom:
+
+    db 0,0,0,0,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,0,0,0,0
+    db 0,0,0,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,0,0,0
+    db 0,0,C_RED,C_RED,C_WHITE,C_WHITE,C_RED,C_RED,C_RED,C_RED,C_WHITE,C_WHITE,C_RED,C_RED,0,0
+    db 0,C_RED,C_RED,C_RED,C_WHITE,C_WHITE,C_RED,C_RED,C_RED,C_RED,C_WHITE,C_WHITE,C_RED,C_RED,C_RED,0
+    db 0,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,0
+    db C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED
+    db C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED
+    db 0,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,C_RED,0
+    db 0,0,0,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,0,0,0
+    db 0,0,0,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,0,0,0
+    db 0,0,0,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,0,0,0
+    db 0,0,0,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,0,0,0
+    db 0,0,0,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,0,0,0
+    db 0,0,0,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,0,0,0
+    db 0,0,0,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,0,0,0
+    db 0,0,0,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,C_SKIN,0,0,0
+
+
+;-----------------------------------------
+; Coin Sprite - 16x16
+;-----------------------------------------
+
+spr_coin:
+    db 0,0,0,0,0,0,C_YELLOW,C_YELLOW,0,0,0,0,0,0,0,0
+    db 0,0,0,0,0,C_YELLOW,C_WHITE,C_WHITE,C_YELLOW,0,0,0,0,0,0,0
+    db 0,0,0,0,C_YELLOW,C_WHITE,C_YELLOW,C_YELLOW,C_WHITE,C_YELLOW,0,0,0,0,0,0
+    db 0,0,0,C_YELLOW,C_WHITE,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_WHITE,C_YELLOW,0,0,0,0,0
+    db 0,0,C_YELLOW,C_WHITE,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_WHITE,C_YELLOW,0,0,0,0
+    db 0,0,C_YELLOW,C_WHITE,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_WHITE,C_YELLOW,0,0,0,0
+    db 0,0,C_YELLOW,C_WHITE,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_WHITE,C_YELLOW,0,0,0,0
+    db 0,0,C_YELLOW,C_WHITE,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_WHITE,C_YELLOW,0,0,0,0
+    db 0,0,C_YELLOW,C_WHITE,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_WHITE,C_YELLOW,0,0,0,0
+    db 0,0,C_YELLOW,C_WHITE,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_WHITE,C_YELLOW,0,0,0,0
+    db 0,0,C_YELLOW,C_WHITE,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_WHITE,C_YELLOW,0,0,0,0
+    db 0,0,0,C_YELLOW,C_WHITE,C_YELLOW,C_YELLOW,C_YELLOW,C_YELLOW,C_WHITE,C_YELLOW,0,0,0,0,0
+    db 0,0,0,0,C_YELLOW,C_WHITE,C_YELLOW,C_YELLOW,C_WHITE,C_YELLOW,0,0,0,0,0,0
+    db 0,0,0,0,0,C_YELLOW,C_WHITE,C_WHITE,C_YELLOW,0,0,0,0,0,0,0
+    db 0,0,0,0,0,0,C_YELLOW,C_YELLOW,0,0,0,0,0,0,0,0
+    db 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+
+;-------- Question Block
+
+spr_question:
+    db 5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5
+    db 5,6,6,6,6,6,6,6,6,6,6,6,6,6,6,5
+    db 5,6,6,6,6,6,6,6,6,6,6,6,6,6,6,5
+    db 5,6,6,6,6,5,5,5,5,5,6,6,6,6,6,5
+    db 5,6,6,6,5,5,6,6,6,6,5,6,6,6,6,5
+    db 5,6,6,6,6,6,6,6,6,5,6,6,6,6,6,5
+    db 5,6,6,6,6,6,6,6,5,6,6,6,6,6,6,5
+    db 5,6,6,6,6,6,6,5,6,6,6,6,6,6,6,5
+    db 5,6,6,6,6,6,5,6,6,6,6,6,6,6,6,5
+    db 5,6,6,6,6,6,5,6,6,6,6,6,6,6,6,5
+    db 5,6,6,6,6,6,5,6,6,6,6,6,6,6,6,5
+    db 5,6,6,6,6,6,6,6,6,6,6,6,6,6,6,5
+    db 5,6,6,6,6,6,5,5,6,6,6,6,6,6,6,5
+    db 5,6,6,6,6,6,5,5,6,6,6,6,6,6,6,5
+    db 5,6,6,6,6,6,6,6,6,6,6,6,6,6,6,5
+    db 5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5
+
+spr_used:
+    db 5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,8,8,8,8,8,8,8,8,8,8,8,8,8,8,5
+    db 5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5
 
 ; ---- sprite lookup: index = form*3 + pose -----------------------------------
 sprite_table:
