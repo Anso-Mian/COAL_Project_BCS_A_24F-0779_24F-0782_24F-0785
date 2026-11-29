@@ -1,184 +1,120 @@
-# Super Mario Engine: Player Module (x86 Assembly)
+# Super Mario Engine in 16-bit NASM
 
-A 16-bit real-mode x86 assembly implementation of the Mario player, camera, input and timing systems, written for the **EL2003 Computer Organization & Assembly Language (COAL)** semester project at FAST NUCES.
+A small side-scrolling platformer in the style of *Super Mario Bros.*, written entirely in **16-bit x86 assembly (NASM)** as a `.COM` program for DOS. It runs in VGA Mode 13h (320x200, 256 colours) and has its own keyboard and timer interrupt handlers, an off-screen frame buffer, fixed-point physics, a scrolling camera, enemies, blocks, pipes, a goal flag, lives and a score.
 
-It builds into a single DOS `.COM` file and runs in DOSBox using VGA Mode 13h (320x200, 256 colours).
+Course project for **EL2003 Computer Organization and Assembly Language (COAL)**, FAST University.
 
-> **Status:** work in progress. This repo covers the player-side modules plus a small test floor. Enemies, mushrooms, the full tile map and level loading are not included yet.
-
----
+| Start of the level | Mid-level: pipe, question block, bricks, Goombas |
+| --- | --- |
+| ![Start of the level](docs/screenshot-start.png) | ![Mid-level](docs/screenshot-midlevel.png) |
 
 ## Features
 
-- **Smooth 30 FPS game loop** driven by a reprogrammed hardware timer (INT 08h), not a delay loop
-- **Multi-key keyboard handling** through a custom INT 09h handler, so Right + Shift + Space work at the same time
-- **Fixed-point physics** (8.8 format): acceleration, friction, braking, gravity, variable-height jumping
-- **Scrolling camera** following Mario through a 960 px (60 tile) wide level
-- **Flicker-free rendering** using an off-screen frame buffer copied to video memory once per frame
-- **Sprite renderer** with transparency, horizontal mirroring, 16x16 / 16x32 sizes and clipping on all four screen edges
-- **Small and Super Mario** forms, each with stand / run / jump poses
-- **Hurt blink effect**: 2 seconds of invulnerability after Super shrinks to Small
-- **Pit detection** with respawn, and an invisible wall on the left edge of the camera
-- Restores the original keyboard and timer interrupts, the 18.2 Hz PIT rate, and text mode on exit
-
----
+- **Mario** with Small and Super forms (16x16 and 16x32 sprites), standing, running and jumping poses, and left/right mirroring. Sprite art is pixel-copied from the project manual.
+- **Smooth physics** in 8.8 fixed point: acceleration, walking and running speed limits, friction, braking, gravity, variable-height jump, terminal fall speed.
+- **Scrolling camera** over a 960-pixel (60-tile) level.
+- **Goombas** that patrol, can be stomped from above, and hurt Mario on side contact.
+- **Question blocks** that give a coin or a mushroom, a **mushroom** that makes Small Mario Super, floating **bricks** and **pipes** with solid tops and sides.
+- **Goal flag**, **lives** (shown as hearts), **score**, **coins**, a **200-second level timer** with a time bonus, and **Level Complete** and **Game Over** screens.
+- Hurt handling: a hit shrinks Super Mario to Small with 2 seconds of blinking invulnerability; a hit on Small Mario, a fall into a pit, or running out of time costs a life.
 
 ## Controls
 
 | Key | Action |
-|---|---|
+| --- | --- |
 | Left / Right arrow | Walk |
 | Left Shift (hold) | Run |
-| Space | Jump (hold = higher, tap = small hop) |
+| Space | Jump (hold for a high jump, tap for a small hop; no double jump) |
 | P | Pause / resume |
-| Esc | Exit to DOS |
-| S | *Test key:* toggle Small / Super Mario |
-| H | *Test key:* hurt (Super becomes Small, 2 s blinking) |
+| Enter | Continue on the Level Complete and Game Over screens |
+| Esc | Quit to DOS |
 
-The **S** and **H** keys exist only to preview both hero forms and the blink effect before the enemy and mushroom modules exist. Remove them later.
+Debug keys (still in the code, remove them for a final build): **S** toggles Small/Super Mario, **H** damages Mario as an enemy hit would.
 
----
+## Rules
 
-## Build and Run
+- **Lives:** start with 3. Lose one by touching a Goomba from the side (as Small Mario), falling into a pit, or when the timer reaches 0. After a death the level restarts and coins are kept.
+- **Game Over:** at 0 lives. Pressing Enter starts a brand-new game (lives, coins and score reset).
+- **Score:** +200 per coin block, +1000 for a mushroom collected while already Super, plus a **time bonus of 50 points per second left** when you reach the flag.
+- **Goal:** touch the flag pole at the end of the level.
 
-**Requirements**
-- [NASM](https://www.nasm.us/)
-- [DOSBox](https://www.dosbox.com/)
+## Build and run
 
-**Assemble**
-```bash
-nasm -f bin mario_player.asm -o MARIO.COM
+Requirements: [NASM](https://www.nasm.us/) and [DOSBox](https://www.dosbox.com/) (or any DOS / VGA-capable environment).
+
+```
+nasm -f bin mario.asm -o MARIO.COM
 ```
 
-**Run**
-```
-DOSBox -> mount the folder containing MARIO.COM -> MARIO.COM
-```
+On Windows you can also run `build.bat`. Then start DOSBox, mount the folder and run the program:
 
-Example inside DOSBox:
 ```
-mount c /path/to/project
+mount c C:\path\to\this\folder
 c:
 MARIO.COM
 ```
 
----
+The program restores the original keyboard and timer interrupts and the text screen when you press Esc.
 
-## How It Works
+## How it works
 
-### Module overview
+The code is a single file organised into modules. The main loop runs once per timer tick (30 per second), so game speed does not depend on the CPU speed.
 
-| Module | Responsibility | Main routines |
-|---|---|---|
-| 2 | Video mode and palette | `SetVideoMode13` |
-| 4 | Sprite drawing | `DrawSprite` |
-| 5 | Frame buffer | `ClearFrame`, `PresentFrame`, `FillRect` |
-| 6 | Camera | `CameraUpdate` |
-| 7 | Keyboard (INT 09h) | `KeyboardISR`, `InstallKeyboard`, `RemoveKeyboard`, `KeyPressedOnce` |
-| 8 | Timer (INT 08h) | `TimerISR`, `InstallTimer`, `RemoveTimer` |
-| 9 | Player movement and physics | `PlayerApplyGravity`, `PlayerHandleInput`, `PlayerMoveX`, `PlayerMoveY`, `FeetOnGround` |
+| Module | What it does |
+| --- | --- |
+| Keyboard (`KeyboardISR`) | Replaces INT 09h. Keeps a 128-entry table of held keys so several keys work at once. Handles the E0 prefix and ignores the fake-shift codes some keyboards send. |
+| Timer (`TimerISR`) | Replaces INT 08h and reprograms the PIT to 30 Hz. Counts ticks for the game loop and chains to the original handler at about 18.2 Hz so the DOS clock stays correct. |
+| Video | Switches to Mode 13h, loads a custom 11-colour palette, draws everything into an off-screen buffer (a second 64 KB segment) and copies it to the screen once per frame with `rep movsw`. |
+| Sprites (`DrawSprite`) | Draws 16x16 or 16x32 bitmaps with transparency, mirroring, blinking and clipping on all four screen edges. |
+| Player (`PlayerHandleInput`, `PlayerMoveX/Y`, ...) | Walk, run, friction, braking, jump, gravity, landing, level edges. Position is stored as whole pixels plus a fraction byte; velocity is a signed 8.8 word. |
+| Camera (`CameraUpdate`) | Follows Mario once he passes screen x = 160, never scrolls backwards, stops at the end of the level, and acts as an invisible left wall. |
+| World objects | Goombas, question blocks, mushroom, coin, bricks, pipes, flag, lives display, Level Complete and Game Over screens. |
 
-### Game loop
-
-Each frame follows this order:
-
-1. Wait for the timer ISR to count a new tick (`hlt` until `tick_count` changes)
-2. Check Esc (exit) and P (pause)
-3. Handle test keys S and H
-4. Update the hero: gravity, input, horizontal move, vertical move
-5. Update the camera and timers (invulnerability, run animation)
-6. Draw the ground and the player into the off-screen buffer
-7. Copy the buffer to video memory with one `rep movsw`
-
-### Keyboard
-
-`KeyboardISR` keeps a 128-byte `key_state` table indexed by scan code (1 = held, 0 = released). It ignores the `E0h` prefix byte and the "fake shift" codes (`2Ah` / `36h`) some keyboards send around arrow keys, so they are not mistaken for the real Left Shift. `KeyPressedOnce` uses a one-byte latch per key for edge detection (one toggle per press).
-
-### Timer
-
-The PIT is set to a divisor of `39773`, giving 30 ticks per second. The original INT 08h handler is chained using an accumulator, so it still runs on average 18.2 times per second and the DOS clock stays correct.
-
-### Frame buffer
-
-The buffer is one 64 KB block placed right after the program's own segment (`CS + 1000h`). The program checks the PSP's top-of-memory word first and exits with an error message if there is not enough free memory.
-
-### Physics (8.8 fixed point)
-
-Velocities are signed 8.8 words. Positions are stored as a **whole-pixel word + a fraction byte**, because a true 8.8 word cannot hold an x position up to 960 (960 x 256 > 65535).
+### Physics constants (8.8 fixed point, per frame at 30 fps)
 
 | Constant | Value | Meaning |
-|---|---|---|
-| `WALK_ACCEL` | 0.125 px/frame^2 | Direction key held |
-| `FRICTION` | 0.0625 px/frame^2 | No direction key |
-| `BRAKE_DECEL` | 0.25 px/frame^2 | Holding the opposite direction |
-| `MAX_WALK_SPEED` | 1.5 px/frame | Walking limit |
-| `MAX_RUN_SPEED` | 2.5 px/frame | Running limit (Shift) |
-| `GRAVITY` | 0.25 px/frame^2 | Added to `vel_y` every frame |
-| `JUMP_START_SPEED` | -5.5 px/frame | Initial jump velocity |
-| `JUMP_CUTOFF_SPEED` | -2.0 px/frame | Upward speed cap when Space is released early |
-| `MAX_FALL_SPEED` | 4.0 px/frame | Terminal velocity |
+| --- | --- | --- |
+| `WALK_ACCEL` | 0.125 px | Speed gained per frame while a direction key is held |
+| `FRICTION` | 0.0625 px | Speed lost per frame with no key held |
+| `BRAKE_DECEL` | 0.25 px | Speed lost per frame when pressing the opposite direction |
+| `MAX_WALK_SPEED` / `MAX_RUN_SPEED` | 1.5 / 2.5 px | Speed limits |
+| `GRAVITY` | 0.25 px | Added to vertical speed every frame |
+| `JUMP_START_SPEED` | -5.5 px | Initial upward speed |
+| `JUMP_CUTOFF_SPEED` | -2.0 px | Upward speed is cut to this when Space is released early |
+| `MAX_FALL_SPEED` | 4.0 px | Terminal fall speed |
 
-### Camera rule
+### Level layout
 
-1. `screen_x = world_x - camera_x`
-2. If `screen_x > 160`, the new camera is `world_x - 160`
-3. The camera is clamped to a maximum of 640
-4. The camera never moves backwards
-5. If Mario would pass the left edge of the camera, he is stopped by an invisible wall
+The demo level is 60 tiles wide with three pits, three Goombas, two question blocks (a coin and a mushroom), a five-brick floating bridge, two pipes and the goal flag. The ground is a one-byte-per-column table (`demo_ground_row`); the objects are defined by the small data tables at the end of `mario.asm`.
 
----
+### Memory
 
-## Test Level
+The program is a `.COM` file (one 64 KB segment, loaded at offset 100h). The frame buffer is the 64 000-byte block in the segment right after it (`CS + 1000h`), and the program checks at start-up that enough memory is free.
 
-The level is a 60-column ground row (`demo_ground_row`). `1` is solid ground and `0` is a pit. Pits are at columns 22-23 and 49-51. In the full game, `FeetOnGround` is meant to be replaced by a proper tile lookup.
+## Notes for developers
 
----
+- The source uses `CPU 186`, so only 8086/186 instructions are allowed. On that CPU a conditional jump reaches only 127 bytes. Where a target is further away, the code uses the pattern below (labels named `.far_skip_N`):
 
-## Sprites
+  ```nasm
+  je      .far_skip_177        ; inverted condition
+  jmp     near exit_game       ; long jump
+  .far_skip_177:
+  ```
 
-Sprites are stored as one byte per pixel (16 per row), with palette index 0 as transparent. Single-letter EQUs (`_`, `r`, `s`, `b`, `n`, `y`) are used only to make the bitmaps readable in the source.
+  If a new routine makes NASM report `short jump is out of range`, apply the same pattern to that line.
+- Every procedure preserves the registers it does not return, and parameters are passed on the stack (`push` the arguments, `call`, and the callee ends with `ret N`).
+- Single-letter names (`_ r s b n y`) are palette aliases used only to draw the sprite bitmaps in the data section.
 
-| Letter | Colour |
-|---|---|
-| `_` | Transparent |
-| `r` | Red (cap, shirt) |
-| `s` | Skin |
-| `b` | Blue (dungarees) |
-| `n` | Brown (hair, moustache, boots) |
-| `y` | Yellow (buttons) |
+## Known limitations
 
-Super Mario is 16x32, made by doubling every row of the small sprite.
+- One hard-coded level; no title screen, no sound, no high-score table.
+- Goombas walk only on the ground, and stomping one gives no score.
+- Bricks are solid platforms but cannot be broken.
+- Collision uses simple box tests, so Mario can overlap pit walls when he falls into a pit.
+- A key tapped and released within a single frame (under 33 ms) can be missed.
 
----
+## Credits
 
-## Known Limitations
-
-- Ground is a flat demo row only: no tile map, platforms or blocks yet
-- Falling into a pit simply resets the hero (no life counter yet)
-- Getting hurt while Small does nothing (death is not implemented)
-- `stomp_chain` is reserved for the future enemy module
-- Not tested on real DOS hardware, only intended for DOSBox
-
----
-
-## Planned
-
-- Tile map and `GetTile` collision
-- Enemies and stomping
-- Mushroom power-up, replacing the S and H test keys
-- Lives, score and HUD
-
----
-
-## Screenshots
-
-<!-- Add screenshots or a GIF here, for example: -->
-<!-- ![Gameplay](screenshots/gameplay.png) -->
-
----
-
-## Author
-
-**Anso**
-FAST NUCES, Computer Science
-Course: EL2003 Computer Organization & Assembly Language
+- Course: EL2003 COAL, FAST University.
+- Sprite art follows Figure 14 of the course project manual.
+- Developed with assistance from Claude (Anthropic).
