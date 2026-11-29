@@ -1,21 +1,22 @@
 # Super Mario Engine in 16-bit NASM
 
-A small side-scrolling platformer in the style of *Super Mario Bros.*, written entirely in **16-bit x86 assembly (NASM)** as a `.COM` program for DOS. It runs in VGA Mode 13h (320x200, 256 colours) and has its own keyboard and timer interrupt handlers, an off-screen frame buffer, fixed-point physics, a scrolling camera, enemies, blocks, pipes, a goal flag, lives and a score.
+A small side-scrolling platformer in the style of *Super Mario Bros.*, written entirely in **16-bit x86 assembly (NASM)** as a `.COM` program for DOS. It runs in VGA Mode 13h (320x200, 256 colours) and has its own keyboard and timer interrupt handlers, an off-screen frame buffer, fixed-point physics, a scrolling camera, enemies, blocks, collectible coins, pipes, a goal flag, an on-screen HUD, lives and a score.
 
 Course project for **EL2003 Computer Organization and Assembly Language (COAL)**, FAST University.
 
-| Start of the level | Mid-level: pipe, question block, bricks, Goombas |
-| --- | --- |
-| ![Start of the level](docs/screenshot-start.png) | ![Mid-level](docs/screenshot-midlevel.png) |
+| Start of the level | Mid-level: pipe, question blocks, bricks, coins | End of the level |
+| --- | --- | --- |
+| ![Start of the level](docs/screenshot-start.png) | ![Mid-level](docs/screenshot-midlevel.png) | ![End of the level](docs/screenshot-end.png) |
 
 ## Features
 
 - **Mario** with Small and Super forms (16x16 and 16x32 sprites), standing, running and jumping poses, and left/right mirroring. Sprite art is pixel-copied from the project manual.
 - **Smooth physics** in 8.8 fixed point: acceleration, walking and running speed limits, friction, braking, gravity, variable-height jump, terminal fall speed.
-- **Scrolling camera** over a 960-pixel (60-tile) level.
-- **Goombas** that patrol, can be stomped from above, and hurt Mario on side contact.
-- **Question blocks** that give a coin or a mushroom, a **mushroom** that makes Small Mario Super, floating **bricks** and **pipes** with solid tops and sides.
-- **Goal flag**, **lives** (shown as hearts), **score**, **coins**, a **200-second level timer** with a time bonus, and **Level Complete** and **Game Over** screens.
+- **Scrolling camera** over a 2400-pixel (150-tile) level, 2.5 times longer than the first version.
+- **Eight Goombas** that patrol, can be stomped from above, and hurt Mario on side contact.
+- **Six question blocks** (four give a coin, two a mushroom), a **mushroom** that makes Small Mario Super, twelve floating **bricks**, five **pipes** with solid tops and sides, and **30 collectible coins** lying on the track (ground arcs and coin rows above the bricks), +200 each.
+- **On-screen HUD**: lives as hearts, `SCORE`, `COIN` and `TIME` counters drawn with a built-in 8x8 font.
+- **Goal flag**, **lives** (shown as hearts), **score**, **coins**, a **300-second level timer** with a time bonus, and **Level Complete** and **Game Over** screens.
 - Hurt handling: a hit shrinks Super Mario to Small with 2 seconds of blinking invulnerability; a hit on Small Mario, a fall into a pit, or running out of time costs a life.
 
 ## Controls
@@ -33,9 +34,9 @@ Debug keys (still in the code, remove them for a final build): **S** toggles Sma
 
 ## Rules
 
-- **Lives:** start with 3. Lose one by touching a Goomba from the side (as Small Mario), falling into a pit, or when the timer reaches 0. After a death the level restarts and coins are kept.
+- **Lives:** start with 3. Lose one by touching a Goomba from the side (as Small Mario), falling into a pit, or when the timer reaches 0. After a death the level restarts, coins and score are kept and the collectible coins reappear.
 - **Game Over:** at 0 lives. Pressing Enter starts a brand-new game (lives, coins and score reset).
-- **Score:** +200 per coin block, +1000 for a mushroom collected while already Super, plus a **time bonus of 50 points per second left** when you reach the flag.
+- **Score:** +200 per coin (collected from the track or from a coin block), +1000 for a mushroom collected while already Super, plus a **time bonus of 50 points per second left** when you reach the flag.
 - **Goal:** touch the flag pole at the end of the level.
 
 ## Build and run
@@ -68,7 +69,8 @@ The code is a single file organised into modules. The main loop runs once per ti
 | Sprites (`DrawSprite`) | Draws 16x16 or 16x32 bitmaps with transparency, mirroring, blinking and clipping on all four screen edges. |
 | Player (`PlayerHandleInput`, `PlayerMoveX/Y`, ...) | Walk, run, friction, braking, jump, gravity, landing, level edges. Position is stored as whole pixels plus a fraction byte; velocity is a signed 8.8 word. |
 | Camera (`CameraUpdate`) | Follows Mario once he passes screen x = 160, never scrolls backwards, stops at the end of the level, and acts as an invisible left wall. |
-| World objects | Goombas, question blocks, mushroom, coin, bricks, pipes, flag, lives display, Level Complete and Game Over screens. |
+| World objects | Goombas, question blocks, mushroom, coin-block animation, collectible track coins (`WorldCoinUpdate/Draw`), bricks, pipes, flag, Level Complete and Game Over screens. |
+| HUD (`DrawHUD`) | Hearts for lives plus SCORE, COIN and TIME read-outs, drawn into the frame buffer with `DrawGlyph` / `DrawHudNumber`. |
 
 ### Physics constants (8.8 fixed point, per frame at 30 fps)
 
@@ -85,7 +87,7 @@ The code is a single file organised into modules. The main loop runs once per ti
 
 ### Level layout
 
-The demo level is 60 tiles wide with three pits, three Goombas, two question blocks (a coin and a mushroom), a five-brick floating bridge, two pipes and the goal flag. The ground is a one-byte-per-column table (`demo_ground_row`); the objects are defined by the small data tables at the end of `mario.asm`.
+The level is 150 tiles (2400 px) wide with seven pits, eight Goombas, six question blocks, twelve bricks (three floating bridges), five pipes, 30 coins and the goal flag at x = 2368. The ground is a one-byte-per-column table (`demo_ground_row`, 1 = ground, 0 = pit); every object is defined by a small data table at the end of `mario.asm` (`enemy_start_*`, `question_start_*`, `brick_*`, `pipe_*`, `wcoin_x/y`), so the level can be edited without touching the code. Keep question blocks out of the take-off and landing zone of pits: a jump that hits a block from below loses its height.
 
 ### Memory
 
@@ -109,6 +111,7 @@ The program is a `.COM` file (one 64 KB segment, loaded at offset 100h). The fra
 
 - One hard-coded level; no title screen, no sound, no high-score table.
 - Goombas walk only on the ground, and stomping one gives no score.
+- Tested in an emulator only: a scripted run with Goombas removed reaches the flag, and the win and game-over flows work. The level has not been play-tested against all eight Goombas, and not on real DOSBox hardware timing.
 - Bricks are solid platforms but cannot be broken.
 - Collision uses simple box tests, so Mario can overlap pit walls when he falls into a pit.
 - A key tapped and released within a single frame (under 33 ms) can be missed.
