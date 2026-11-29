@@ -1,21 +1,20 @@
 ; ============================================================================
-;  MARIO PLAYER MODULE  -  EL2003 COAL Semester Project (Super Mario Engine)
-;  Covers: Module 4 (sprites), Module 5 (frame buffer), Module 6 (camera),
-;          Module 7 (keyboard INT 09h), Module 8 (timer INT 08h),
-;          Module 9 (player movement and physics) + a tiny test floor.
+;  SUPER MARIO ENGINE  -  EL2003 COAL Semester Project (16-bit NASM, DOS)
+;  Mode 13h graphics, own keyboard (INT 09h) and timer (INT 08h) handlers,
+;  off-screen frame buffer, fixed-point physics, scrolling camera, Goombas,
+;  question blocks, mushroom, bricks, pipes, coins on the track, goal flag,
+;  lives, score, on-screen HUD (score / coins / time) and end screens.
 ;
-;  Build :  nasm -f bin mario_player.asm -o MARIO.COM
+;  Build :  nasm -f bin mario.asm -o MARIO.COM
 ;  Run   :  DOSBox  ->  MARIO.COM
 ;
-;  CONTROLS (Appendix A.3)
+;  CONTROLS
 ;      Left / Right arrow ... walk            Left Shift ... run (hold)
 ;      Space ................ jump (hold = higher, tap = small hop)
 ;      P .................... pause / resume   Esc ........... exit to DOS
+;      Enter ................ continue on the Level Complete / Game Over screen
 ;      S .................... TEST KEY: toggle Small <-> Super Mario
-;      H .................... TEST KEY: hurt (Super -> Small + 2 s blinking)
-;
-;  The S and H keys only exist so you can SEE both hero forms and the blink
-;  effect before the enemy / mushroom modules are written.  Delete them later.
+;      H .................... TEST KEY: hurt (as an enemy hit)
 ; ============================================================================
 
 BITS 16
@@ -39,26 +38,42 @@ CONTENT_COIN        EQU 0           ; block gives a coin  (question block)
 CONTENT_MUSHROOM    EQU 1           ; block will give a mushroom (question block)
 
 ; --- level geometry (Section 5.3, Appendix A.4) -----------------------------
-LEVEL_COLS          EQU 60                  ; level width in tiles
-ENEMY_COUNT         EQU 3                   ; number of Goombas in this demo
-QUESTION_COUNT      EQU 2                   ; question block counts
-LEVEL_WIDTH_PX      EQU LEVEL_COLS*TILE_SIZE    ; 960 pixels
-CAMERA_MAX          EQU LEVEL_WIDTH_PX-SCREEN_W ; 640 = last camera position
+LEVEL_COLS          EQU 150                 ; level width in tiles (2400 pixels)
+ENEMY_COUNT         EQU 8                   ; number of Goombas
+QUESTION_COUNT      EQU 6                   ; question blocks
+LEVEL_WIDTH_PX      EQU LEVEL_COLS*TILE_SIZE    ; 2400 pixels
+CAMERA_MAX          EQU LEVEL_WIDTH_PX-SCREEN_W ; 2080 = last camera position
 CAMERA_FOLLOW_X     EQU 160                 ; camera starts following here
-MARIO_MAX_X         EQU LEVEL_WIDTH_PX-TILE_SIZE ; 944 = right end of level
+MARIO_MAX_X         EQU LEVEL_WIDTH_PX-TILE_SIZE ; 2384 = right end of level
 GROUND_TOP          EQU 160                 ; y of ground row 10 = Mario's feet
 START_X             EQU 32                  ; start position (worked example)
 PIT_Y               EQU 192                 ; sprite top at/below this = pit
 
-BRICK_COUNT         EQU 5
+BRICK_COUNT         EQU 12
 
-PIPE_COUNT          EQU 2
+PIPE_COUNT          EQU 5
 PIPE_WIDTH          EQU 32
 PIPE_TOP_WIDTH      EQU 40
 PIPE_TOP_HEIGHT     EQU 8
 
-FLAG_X              EQU 928
+FLAG_X              EQU 2368                ; flag pole near the end of the track
 FLAG_Y              EQU 48
+
+START_TIME          EQU 300     ; seconds on the level clock
+COIN_SCORE          EQU 200     ; points for every coin
+WCOIN_COUNT         EQU 30      ; coins lying on the track
+
+; --- HUD font: glyph numbers (digits 0-9 are glyphs 0-9) --------------------
+G_S                 EQU 10
+G_C                 EQU 11
+G_O                 EQU 12
+G_R                 EQU 13
+G_E                 EQU 14
+G_I                 EQU 15
+G_N                 EQU 16
+G_T                 EQU 17
+G_M                 EQU 18
+G_END               EQU 0FFh    ; ends a HUD string
 
 ; --- hero hit-box probes (hit-box is ~12 px wide, centred in the 16 px box) -
 FOOT_PROBE_LEFT     EQU 2
@@ -152,9 +167,10 @@ start:
         call    SetVideoMode13          ; Module 2: Mode 13h + palette
         call    PlayerReset             ; hero at start position, camera 0
         call    EnemyInit                ; place the Goombas in the level
-        call    QuestionBlockInit       
+        call    QuestionBlockInit
+        call    WorldCoinInit           ; put every coin on the track
 
-        mov word [time_left],200          ;game timer 200 start at the start
+        mov word [time_left],START_TIME          ;game timer starts at START_TIME seconds
         mov byte [time_tick],0
         mov byte [level_complete],0
 
@@ -174,7 +190,9 @@ main_loop:
 
         ; ---- Esc = leave the game (A.3) ------------------------------------
         cmp     byte [key_state+SC_ESC],0
-        jne     exit_game
+        je      .far_skip_177         ; jne exit_game is too far for a short jump,
+        jmp     near exit_game     ; so: skip over a long jump when the condition is false
+.far_skip_177:
 
         ; ---- P = pause / resume (edge triggered: one toggle per press) ------
         push    word SC_P
@@ -224,6 +242,7 @@ main_loop:
         call    QuestionBlockUpdate 
         call    BrickBlockCollision
         call    CoinUpdate
+        call    WorldCoinUpdate         ; collect coins lying on the track
         call    MushroomUpdate
         call    CameraUpdate            ; Section 5.3 camera rule + left wall
         call    PlayerUpdateTimers      ; invulnerability + run animation    (this is for fps )
@@ -246,10 +265,12 @@ main_loop:
         call    BrickBlockDraw
         call    QuestionBlockDraw
         call    CoinDraw
+        call    WorldCoinDraw
         call    MushroomDraw
         call    EnemyDraw
         call    DrawPlayer
         call    DrawLives
+        call    DrawHUD                 ; score / coins / time
         call    PresentFrame
         jmp     main_loop
 
@@ -987,7 +1008,7 @@ RespawnLevel:
         call    PlayerReset
         call    EnemyInit
         call    QuestionBlockInit
-        mov     word [time_left],200
+        mov     word [time_left],START_TIME
         mov     byte [time_tick],0
         mov     byte [level_complete],0
         ret
@@ -997,6 +1018,7 @@ RestartGame:
         mov     byte [lives],START_LIVES
         mov     word [coin_count],0
         mov     word [score_value],0
+        call    WorldCoinInit           ; brand-new game: coins are back
         call    RespawnLevel
         ret
 
@@ -1637,24 +1659,28 @@ DrawGround:
 ; camera position before calling DrawSprite.
 
 EnemyInit:
-        mov     word [enemy_x],240
-        mov     word [enemy_x+2],480
-        mov     word [enemy_x+4],720
-        mov     word [enemy_left],210
-        mov     word [enemy_left+2],450
-        mov     word [enemy_left+4],690
-        mov     word [enemy_right],290
-        mov     word [enemy_right+2],510
-        mov     word [enemy_right+4],750
-        mov     byte [enemy_dir],1
-        mov     byte [enemy_dir+1],1
-        mov     byte [enemy_dir+2],1
-        mov     byte [enemy_active],1
-        mov     byte [enemy_active+1],1
-        mov     byte [enemy_active+2],1
-        mov     byte [enemy_anim],0
-        mov     byte [enemy_anim+1],0
-        mov     byte [enemy_anim+2],0
+        push    ax
+        push    bx
+        push    si
+        xor     si,si                   ; word-array offset 0,2,4,...
+        xor     bx,bx                   ; byte-array index 0,1,2,...
+.loop:                                  ; copy one Goomba from the start tables
+        mov     ax,[enemy_start_x+si]
+        mov     [enemy_x+si],ax
+        mov     ax,[enemy_start_left+si]
+        mov     [enemy_left+si],ax
+        mov     ax,[enemy_start_right+si]
+        mov     [enemy_right+si],ax
+        mov     byte [enemy_dir+bx],1   ; walking right
+        mov     byte [enemy_active+bx],1
+        mov     byte [enemy_anim+bx],0
+        add     si,2
+        inc     bx
+        cmp     bx,ENEMY_COUNT
+        jb      .loop
+        pop     si
+        pop     bx
+        pop     ax
         ret
 
 ; ----------------------------------------------------------------------------
@@ -1670,7 +1696,9 @@ EnemyUpdate:
         xor     bx,bx                   ; byte-array index: 0, 1, 2
 .loop:
         cmp     byte [enemy_active+bx],0
-        je      .next_enemy
+        jne     .far_skip_1673        ; je .next_enemy is too far for a short jump,
+        jmp     near .next_enemy   ; so: skip over a long jump when the condition is false
+.far_skip_1673:
 
         ; ---- slow the enemy down: move once every two frames ---------------
         inc     byte [enemy_anim+bx]
@@ -1745,7 +1773,9 @@ EnemyUpdate:
         add     si,2
         inc     bx
         cmp     bx,ENEMY_COUNT
-        jb      .loop
+        jae     .far_skip_1748        ; jb .loop is too far for a short jump,
+        jmp     near .loop         ; so: skip over a long jump when the condition is false
+.far_skip_1748:
 
         pop     si
         pop     dx
@@ -1786,23 +1816,31 @@ EnemyDraw:
 ;   Question Block initialization
 ;-----------------------------------------------------------------------------
 QuestionBlockInit:
-    mov word [question_x],200
-    mov word [question_x+2],350
+    push ax
+    push bx
+    push si
+    xor si,si
+    xor bx,bx
+.loop:                                  ; copy one block from the start tables
+    mov ax,[question_start_x+si]
+    mov [question_x+si],ax
+    mov ax,[question_start_y+si]
+    mov [question_y+si],ax
+    mov al,[question_start_content+bx]
+    mov [question_content+bx],al
+    mov byte [question_used+bx],0
+    add si,2
+    inc bx
+    cmp bx,QUESTION_COUNT
+    jb .loop
 
-    mov word [question_y],96
-    mov word [question_y+2],96
-
-    mov byte [question_used],0
-    mov byte [question_used+1],0
-    
-    mov byte [question_content],CONTENT_COIN
-    mov byte [question_content+1],CONTENT_MUSHROOM
-    
     mov byte [mushroom_active],0
-    
     mov byte [coin_active],0
     mov byte [coin_timer],0
 
+    pop si
+    pop bx
+    pop ax
     ret
 
 ;-----------------------------------------------------------------------------
@@ -1820,22 +1858,30 @@ QuestionBlockUpdate:
 
 .loop:
     cmp byte [question_used+bx],1
-    je .next
+    jne     .far_skip_1823        ; je .next is too far for a short jump,
+    jmp     near .next         ; so: skip over a long jump when the condition is false
+.far_skip_1823:
 
     ; Check whether Mario is moving upward
     cmp word [player_prev_vy],0
-    jge .next
+    jl      .far_skip_1827        ; jge .next is too far for a short jump,
+    jmp     near .next         ; so: skip over a long jump when the condition is false
+.far_skip_1827:
 
     ; Check horizontal overlap
     mov ax,[x_int]
     add ax,14
     cmp ax,[question_x+si]
-    jl .next
+    jge     .far_skip_1833        ; jl .next is too far for a short jump,
+    jmp     near .next         ; so: skip over a long jump when the condition is false
+.far_skip_1833:
 
     mov ax,[question_x+si]
     add ax,15
     cmp [x_int],ax
-    jg .next
+    jle     .far_skip_1838        ; jg .next is too far for a short jump,
+    jmp     near .next         ; so: skip over a long jump when the condition is false
+.far_skip_1838:
 
     ; Find Mario's height
     mov dx,TILE_SIZE
@@ -1919,7 +1965,9 @@ QuestionBlockUpdate:
     add si,2
     inc bx
     cmp bx,QUESTION_COUNT
-    jb .loop
+    jae     .far_skip_1922        ; jb .loop is too far for a short jump,
+    jmp     near .loop         ; so: skip over a long jump when the condition is false
+.far_skip_1922:
 
     pop si
     pop dx
@@ -1980,7 +2028,9 @@ MushroomUpdate:
     push dx
 
     cmp byte [mushroom_active],0
-    je .done
+    jne     .far_skip_1983        ; je .done is too far for a short jump,
+    jmp     near .done         ; so: skip over a long jump when the condition is false
+.far_skip_1983:
 
     ;--------------------------------
     ; First make mushroom fall
@@ -2197,7 +2247,9 @@ BrickBlockCollision:
     mov ax,[x_int]
     add ax,15
     cmp ax,[brick_x+si]
-    jb .next
+    jae     .far_skip_2200        ; jb .next is too far for a short jump,
+    jmp     near .next         ; so: skip over a long jump when the condition is false
+.far_skip_2200:
 
     mov ax,[brick_x+si]
     add ax,16
@@ -2274,7 +2326,9 @@ BrickBlockCollision:
     add si,2
     inc bx
     cmp bx,BRICK_COUNT
-    jb .loop
+    jae     .far_skip_2277        ; jb .loop is too far for a short jump,
+    jmp     near .loop         ; so: skip over a long jump when the condition is false
+.far_skip_2277:
 
 .done:
     pop si
@@ -2534,7 +2588,9 @@ PipeVerticalCollision:
     add si,2
     inc bx
     cmp bx,PIPE_COUNT
-    jb .loop
+    jae     .far_skip_2537        ; jb .loop is too far for a short jump,
+    jmp     near .loop         ; so: skip over a long jump when the condition is false
+.far_skip_2537:
 
 .done:
     pop si
@@ -2719,6 +2775,319 @@ DrawLives:
 
 
 ; ============================================================================
+;              COINS ON THE TRACK AND ON-SCREEN HUD (SCORE / COINS / TIME)
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+;  WorldCoinInit  -  every coin on the track becomes collectable again
+;  Input / Output / Changes : none / wcoin_taken / none
+; ----------------------------------------------------------------------------
+WorldCoinInit:
+        push    ax
+        push    cx
+        push    di
+        push    es
+        push    cs
+        pop     es                      ; ES = our data segment
+        mov     di,wcoin_taken
+        mov     cx,WCOIN_COUNT
+        xor     al,al
+        rep     stosb                   ; 0 = still lying on the track
+        pop     es
+        pop     di
+        pop     cx
+        pop     ax
+        ret
+
+; ----------------------------------------------------------------------------
+;  WorldCoinUpdate  -  Mario touches a coin: it disappears, +1 coin, +200 score
+;  Box test: Mario's 12 px wide hit-box against the 12x12 inside of the coin.
+;  Input / Output / Changes : x_int, y_int, form / wcoin_taken, coin_count,
+;                             score_value / none
+; ----------------------------------------------------------------------------
+WorldCoinUpdate:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        mov     dx,[y_int]              ; DX = Mario's feet
+        mov     di,dx
+        sub     di,TILE_SIZE            ; DI = Mario's head (Small)
+        cmp     byte [form],0
+        je      .height_ready
+        sub     di,TILE_SIZE            ; Super Mario is 32 px tall
+.height_ready:
+        xor     si,si                   ; word offset into wcoin_x / wcoin_y
+        xor     bx,bx                   ; byte index into wcoin_taken
+.loop:
+        cmp     byte [wcoin_taken+bx],0
+        jne     .next                   ; already collected
+        mov     ax,[x_int]
+        add     ax,13                   ; Mario's right edge
+        mov     cx,[wcoin_x+si]
+        add     cx,2                    ; coin's left edge
+        cmp     ax,cx
+        jl      .next
+        mov     ax,[x_int]
+        add     ax,2                    ; Mario's left edge
+        mov     cx,[wcoin_x+si]
+        add     cx,14                   ; coin's right edge
+        cmp     ax,cx
+        jg      .next
+        mov     cx,[wcoin_y+si]
+        add     cx,14                   ; coin's bottom edge
+        cmp     di,cx                   ; Mario's head below the coin?
+        jg      .next
+        mov     cx,[wcoin_y+si]
+        add     cx,2                    ; coin's top edge
+        cmp     dx,cx                   ; Mario's feet above the coin?
+        jl      .next
+        mov     byte [wcoin_taken+bx],1 ; collected
+        inc     word [coin_count]
+        add     word [score_value],COIN_SCORE
+.next:
+        add     si,2
+        inc     bx
+        cmp     bx,WCOIN_COUNT
+        jb      .loop
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
+
+; ----------------------------------------------------------------------------
+;  WorldCoinDraw  -  draw every coin that is still on the track and on screen
+;  Input / Output / Changes : wcoin_*, camera_x / frame buffer / none
+; ----------------------------------------------------------------------------
+WorldCoinDraw:
+        push    ax
+        push    bx
+        push    si
+        xor     si,si
+        xor     bx,bx
+.loop:
+        cmp     byte [wcoin_taken+bx],0
+        jne     .next
+        mov     ax,[wcoin_x+si]
+        sub     ax,[camera_x]           ; screen x = world x - camera x
+        cmp     ax,-TILE_SIZE
+        jle     .next                   ; completely left of the screen
+        cmp     ax,SCREEN_W
+        jge     .next                   ; completely right of the screen
+        push    ax
+        push    word [wcoin_y+si]
+        push    word spr_coin
+        push    word 0
+        call    DrawSprite
+.next:
+        add     si,2
+        inc     bx
+        cmp     bx,WCOIN_COUNT
+        jb      .loop
+        pop     si
+        pop     bx
+        pop     ax
+        ret
+
+; ----------------------------------------------------------------------------
+;  DrawGlyph(x, y, glyph, colour)   (parameters pushed in this order)
+;  Purpose : draw one 8x8 font character into the frame buffer (set bits only)
+;  Input   : [bp+10]=x  [bp+8]=y  [bp+6]=glyph number  [bp+4]=colour
+;  Output  : frame buffer           Changes : none (callee pops 8 bytes)
+; ----------------------------------------------------------------------------
+DrawGlyph:
+        push    bp
+        mov     bp,sp
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        push    es
+        mov     ax,[bp+10]              ; x
+        mov     bx,[bp+8]               ; y
+        mov     si,[bp+6]               ; glyph number
+        mov     dl,[bp+4]               ; colour
+        shl     si,3                    ; 8 bytes per glyph
+        add     si,font_glyphs          ; SI = this glyph's 8 row bytes
+        mov     di,bx
+        shl     di,8                    ; y*256
+        shl     bx,6                    ; y*64
+        add     di,bx
+        add     di,ax                   ; DI = y*320 + x
+        mov     es,[fb_seg]
+        mov     dh,8                    ; 8 rows
+.row_loop:
+        mov     al,[si]                 ; one row: bit 7 = leftmost pixel
+        inc     si
+        mov     cx,8
+.bit_loop:
+        shl     al,1                    ; leftmost remaining bit -> carry
+        jnc     .skip_pixel
+        mov     [es:di],dl              ; bit set: plot the pixel
+.skip_pixel:
+        inc     di
+        loop    .bit_loop
+        add     di,SCREEN_W-8           ; start of the next row
+        dec     dh
+        jnz     .row_loop
+        pop     es
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret     8
+
+; ----------------------------------------------------------------------------
+;  DrawHudText(x, y, string)   (parameters pushed in this order)
+;  Purpose : white text with a black shadow; string = glyph numbers ending in
+;            G_END. Each character is 8 pixels wide.
+;  Input   : [bp+8]=x  [bp+6]=y  [bp+4]=address of the string
+;  Output  : frame buffer           Changes : none (callee pops 6 bytes)
+; ----------------------------------------------------------------------------
+DrawHudText:
+        push    bp
+        mov     bp,sp
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        mov     ax,[bp+8]               ; AX = x of the next character
+        mov     bx,[bp+6]               ; BX = y
+        mov     si,[bp+4]
+.next_char:
+        mov     dl,[si]
+        cmp     dl,G_END
+        je      .done
+        xor     dh,dh                   ; DX = glyph number
+        inc     ax                      ; shadow: one pixel right and down
+        push    ax
+        mov     cx,bx
+        inc     cx
+        push    cx
+        push    dx
+        push    word C_BLACK
+        call    DrawGlyph
+        dec     ax                      ; the real character on top
+        push    ax
+        push    bx
+        push    dx
+        push    word C_WHITE
+        call    DrawGlyph
+        add     ax,8
+        inc     si
+        jmp     .next_char
+.done:
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret     6
+
+; ----------------------------------------------------------------------------
+;  DrawHudNumber(x, y, value, digits)   (parameters pushed in this order)
+;  Purpose : zero-padded decimal number, same look as DrawHudText
+;  Input   : [bp+10]=x  [bp+8]=y  [bp+6]=value  [bp+4]=number of digits
+;  Output  : frame buffer           Changes : none (callee pops 8 bytes)
+; ----------------------------------------------------------------------------
+DrawHudNumber:
+        push    bp
+        mov     bp,sp
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        mov     ax,[bp+6]               ; value
+        mov     cx,[bp+4]               ; digit count
+        mov     di,cx                   ; remember it
+        mov     bx,10                   ; divisor
+.split:                                 ; push digits, least significant first
+        xor     dx,dx
+        div     bx                      ; AX = AX/10, DX = remainder
+        push    dx
+        loop    .split
+        mov     cx,di
+        mov     ax,[bp+10]              ; AX = x of the next digit
+        mov     bx,[bp+8]               ; BX = y
+.show:                                  ; pop most significant digit first
+        pop     dx                      ; digit value = glyph number
+        inc     ax                      ; shadow
+        push    ax
+        mov     si,bx
+        inc     si
+        push    si
+        push    dx
+        push    word C_BLACK
+        call    DrawGlyph
+        dec     ax                      ; digit
+        push    ax
+        push    bx
+        push    dx
+        push    word C_WHITE
+        call    DrawGlyph
+        add     ax,8
+        loop    .show
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret     8
+
+; ----------------------------------------------------------------------------
+;  DrawHUD  -  SCORE, COIN and TIME on the top line (lives are drawn by
+;              DrawLives at the left)
+;  Input / Output / Changes : score_value, coin_count, time_left / frame buffer / none
+; ----------------------------------------------------------------------------
+DrawHUD:
+        push    word 72
+        push    word 9
+        push    word hud_str_score
+        call    DrawHudText
+        push    word 116
+        push    word 9
+        push    word [score_value]
+        push    word 6
+        call    DrawHudNumber
+
+        push    word 176
+        push    word 9
+        push    word hud_str_coin
+        call    DrawHudText
+        push    word 212
+        push    word 9
+        push    word [coin_count]
+        push    word 2
+        call    DrawHudNumber
+
+        push    word 244
+        push    word 9
+        push    word hud_str_time
+        call    DrawHudText
+        push    word 280
+        push    word 9
+        push    word [time_left]
+        push    word 3
+        call    DrawHudNumber
+        ret
+
+; ============================================================================
 ;                                   DATA
 ; ============================================================================
 msg_no_memory   db  'Not enough free memory for the frame buffer.',13,10,'$'
@@ -2764,12 +3133,17 @@ camera_x        dw  0
 lives           db  START_LIVES
 
 ; ---- Goomba state: word arrays use offsets 0,2,4; byte arrays use 0,1,2 -
-enemy_x         dw  0,0,0               ; left edge in world pixels
-enemy_left      dw  0,0,0               ; left patrol limit
-enemy_right     dw  0,0,0               ; right patrol limit
-enemy_dir       db  0,0,0               ; 1 = right, 0 = left
-enemy_active    db  0,0,0               ; 1 = alive, 0 = defeated
-enemy_anim      db  0,0,0               ; frame counter for slower movement
+enemy_x         times ENEMY_COUNT dw 0
+enemy_left      times ENEMY_COUNT dw 0
+enemy_right     times ENEMY_COUNT dw 0
+enemy_dir       times ENEMY_COUNT db 0
+enemy_active    times ENEMY_COUNT db 0
+enemy_anim      times ENEMY_COUNT db 0
+
+; ---- where each Goomba starts and how far it patrols (world pixels) ---------
+enemy_start_x     dw 240,480,720,1040,1380,1460,1880,2260
+enemy_start_left  dw 210,450,690,1000,1340,1440,1850,2240
+enemy_start_right dw 290,510,750,1090,1420,1490,1920,2300
 
 ;-------------- Coin data
 coin_x       dw 0
@@ -2778,14 +3152,17 @@ coin_active  db 0
 coin_timer   db 0
 
 ;----------------- Question Block data
-question_x      dw 0,0
-question_y      dw 0,0
-question_used   db 0,0
-question_content db 0,0             ; what each block holds
+question_x      times QUESTION_COUNT dw 0
+question_y      times QUESTION_COUNT dw 0
+question_used   times QUESTION_COUNT db 0
+question_content times QUESTION_COUNT db 0   ; what each block holds
+question_start_x       dw 200,350,680,1040,1720,2290
+question_start_y       dw 96,96,96,96,96,96
+question_start_content db CONTENT_COIN,CONTENT_MUSHROOM,CONTENT_COIN,CONTENT_COIN,CONTENT_MUSHROOM,CONTENT_COIN
 
 ;-------------Bricks can be used as floating bridges
-brick_x dw 400,416,432,448,464
-brick_y dw 96,96,96,96,96
+brick_x dw 400,416,432,448,464,1280,1296,1312,1328,1900,1916,1932
+brick_y dw 96,96,96,96,96,96,96,96,96,96,96,96
 
 ;------------- Mushroom data
 
@@ -2801,9 +3178,9 @@ coin_count      dw  0
 time_left       dw  0
 
 ;--------------Pipe data
-pipe_x      dw 300,520
-pipe_y      dw 112,96
-pipe_height dw 48,64
+pipe_x      dw 300,520,1232,1650,1984
+pipe_y      dw 112,96,112,112,112
+pipe_height dw 48,64,48,48,48
 
 ;------------------------Flag data
 flag_x          dw FLAG_X
@@ -2837,9 +3214,46 @@ str_enter       db  'Press ENTER for the title',0
 ; ---- test level: one byte per tile column, 1 = ground, 0 = pit -------------
 foot_probe_offsets db FOOT_PROBE_LEFT, FOOT_PROBE_RIGHT
 demo_ground_row:
-        db  1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1     ; cols  0-19
-        db  1,1,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1     ; cols 20-39, pit at 22-23
-        db  1,1,1,1,1,1,1,1,1,0,0,0,1,1,1,1,1,1,1,1     ; cols 40-59, pit at 49-51
+        db  1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1     ; cols   0- 19
+        db  1,1,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1     ; cols  20- 39
+        db  1,1,1,1,1,1,1,1,1,0,0,0,1,1,1,1,1,1,1,1     ; cols  40- 59
+        db  1,1,1,1,1,1,1,1,1,1,0,0,0,1,1,1,1,1,1,1     ; cols  60- 79
+        db  1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,1,1,1     ; cols  80- 99
+        db  1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,1,1,1,1,1     ; cols 100-119
+        db  1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,1,1,1     ; cols 120-139
+        db  1,1,1,1,1,1,1,1,1,1     ; cols 140-149
+
+; ---- HUD font: 8x8 glyphs, one byte per row, bit 7 = leftmost pixel ---------
+; glyph numbers: 0-9 = digits, then S C O R E I N T M (see the G_* constants)
+font_glyphs:
+        db  070h,088h,098h,0A8h,0C8h,088h,070h,000h   ; 0
+        db  020h,060h,020h,020h,020h,020h,070h,000h   ; 1
+        db  070h,088h,008h,010h,020h,040h,0F8h,000h   ; 2
+        db  070h,088h,008h,030h,008h,088h,070h,000h   ; 3
+        db  010h,030h,050h,090h,0F8h,010h,010h,000h   ; 4
+        db  0F8h,080h,0F0h,008h,008h,088h,070h,000h   ; 5
+        db  030h,040h,080h,0F0h,088h,088h,070h,000h   ; 6
+        db  0F8h,008h,010h,020h,040h,040h,040h,000h   ; 7
+        db  070h,088h,088h,070h,088h,088h,070h,000h   ; 8
+        db  070h,088h,088h,078h,008h,010h,060h,000h   ; 9
+        db  078h,080h,080h,070h,008h,008h,0F0h,000h   ; S
+        db  070h,088h,080h,080h,080h,088h,070h,000h   ; C
+        db  070h,088h,088h,088h,088h,088h,070h,000h   ; O
+        db  0F0h,088h,088h,0F0h,0A0h,090h,088h,000h   ; R
+        db  0F8h,080h,080h,0F0h,080h,080h,0F8h,000h   ; E
+        db  070h,020h,020h,020h,020h,020h,070h,000h   ; I
+        db  088h,0C8h,0C8h,0A8h,098h,098h,088h,000h   ; N
+        db  0F8h,020h,020h,020h,020h,020h,020h,000h   ; T
+        db  088h,0D8h,0A8h,0A8h,088h,088h,088h,000h   ; M
+
+hud_str_score   db  G_S,G_C,G_O,G_R,G_E,G_END
+hud_str_coin    db  G_C,G_O,G_I,G_N,G_END
+hud_str_time    db  G_T,G_I,G_M,G_E,G_END
+
+; ---- coins lying on the track (world pixels; 1 = already collected) ---------
+wcoin_x         dw  96,112,128,348,364,380,400,416,432,448,464,600,616,840,856,872,1116,1140,1164,1280,1296,1312,1328,1524,1540,1700,1716,2200,2216,2232
+wcoin_y         dw  144,144,144,120,120,120,72,72,72,72,72,144,144,144,144,144,120,112,120,72,72,72,72,120,120,144,144,144,144,144
+wcoin_taken     times WCOIN_COUNT db 0
 
 ; ---- palette: R,G,B with 6 bits per channel (= 8-bit value / 4) -----------
 palette_table:
