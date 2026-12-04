@@ -3,7 +3,8 @@
 ;  Mode 13h graphics, own keyboard (INT 09h) and timer (INT 08h) handlers,
 ;  off-screen frame buffer, fixed-point physics, scrolling camera, Goombas,
 ;  question blocks, mushroom, bricks, pipes, coins on the track, goal flag,
-;  lives, score, on-screen HUD (score / coins / time) and end screens.
+;  lives, score, on-screen HUD (score / coins / time), end screens
+;  and background music on the PC speaker (Mario theme).
 ;
 ;  Build :  nasm -f bin mario.asm -o MARIO.COM
 ;  Run   :  DOSBox  ->  MARIO.COM
@@ -105,6 +106,13 @@ PIT_DIVISOR         EQU 39773   ; 1193182 Hz / 39773 = 30.0 ticks per second
 INVULN_FRAMES       EQU 60      ; 2 seconds at 30 fps
 ANIM_FRAMES_SHIFT   EQU 2       ; swap run-pose every 2^2 = 4 frames
 
+; --- music ------------------------------------------------------------------
+; Note lengths in the melody table were written for an 18.2 Hz clock. The game
+; timer runs at 30 Hz, so DUR(n) converts n old ticks into 30 Hz ticks
+; (n * 30 / 18, rounded). Done by the assembler, costs nothing at run time.
+%define DUR(n)  (((n)*30+9)/18)
+MUSIC_END_MARKER    EQU 0FFFFh  ; divisor value that means "restart the song"
+
 ; --- sprite flags for DrawSprite -------------------------------------------
 SPR_MIRROR          EQU 1       ; bit 0: draw flipped left<->right
 SPR_HIDE            EQU 2       ; bit 1: draw nothing (blink effect)
@@ -164,6 +172,8 @@ start:
 .memory_ok:
         call    InstallKeyboard         ; Module 7: take over INT 09h
         call    InstallTimer            ; Module 8: take over INT 08h, 30 Hz
+                                        ; (the music is driven from TimerISR,
+                                        ;  so it starts as soon as this runs)
         call    SetVideoMode13          ; Module 2: Mode 13h + palette
         call    PlayerReset             ; hero at start position, camera 0
         call    EnemyInit                ; place the Goombas in the level
@@ -279,6 +289,9 @@ main_loop:
 ; ----------------------------------------------------------------------------
 exit_game:
         call    RemoveTimer             ; original INT 08h + 18.2 Hz PIT rate
+                                        ; (music stops being updated here)
+        call    StopSpeaker             ; silence the PC speaker AFTER the timer
+                                        ; handler is gone, so nothing re-enables it
         call    RemoveKeyboard          ; original INT 09h
         mov     ax,0003h                ; back to 80x25 text mode
         int     10h
@@ -433,10 +446,11 @@ KeyPressedOnce:
 
 ; ----------------------------------------------------------------------------
 ;  TimerISR  -  hardware interrupt handler for IRQ0 (system timer, 30 Hz)
-;  Purpose : count game ticks. The BIOS/DOS clock expects 18.2 Hz, so the old
-;            handler is chained only when an accumulator overflows; on average
-;            it then runs 18.2 times per second and the DOS time stays right.
-;  Input   : none          Output : tick_count (+1), bios_acc
+;  Purpose : count game ticks and advance the background music. The BIOS/DOS
+;            clock expects 18.2 Hz, so the old handler is chained only when an
+;            accumulator overflows; on average it then runs 18.2 times per
+;            second and the DOS time stays right.
+;  Input   : none          Output : tick_count (+1), bios_acc, music state
 ;  Changes : nothing
 ; ----------------------------------------------------------------------------
 TimerISR:
@@ -445,6 +459,7 @@ TimerISR:
         push    cs
         pop     ds
         inc     word [tick_count]       ; one more game frame is allowed
+        call    MusicTick               ; music runs at the steady 30 Hz rate
         mov     ax,[bios_acc]
         add     ax,PIT_DIVISOR          ; each tick = PIT_DIVISOR/65536 of a
         mov     [bios_acc],ax           ; BIOS tick. Carry = a whole BIOS tick
@@ -512,6 +527,85 @@ RemoveTimer:
         sti
         pop     dx
         pop     ax
+        ret
+
+; ============================================================================
+;                       MODULE 10: MUSIC (PC SPEAKER, PIT CHANNEL 2)
+; ============================================================================
+;  The melody is a table of (divisor, length) word pairs. TimerISR calls
+;  MusicTick once per 30 Hz tick; MusicTick counts the current note down and
+;  loads the next one when it is finished. PIT channel 2 only drives the
+;  speaker, so it does not disturb the game timer on channel 0.
+
+; ----------------------------------------------------------------------------
+;  MusicTick  -  advance the song by one 30 Hz tick (called from TimerISR)
+;  Input   : DS = our segment (TimerISR already set it)
+;  Output  : note_index, note_timer, speaker state
+;  Changes : nothing (AX, BX, SI saved)
+; ----------------------------------------------------------------------------
+MusicTick:
+        push    ax
+        push    bx
+        push    si
+
+        cmp     word [note_timer],0
+        jle     .load_next_note
+        dec     word [note_timer]       ; current note still sounding
+        jmp     .done
+
+.load_next_note:
+        mov     si,[note_index]
+        shl     si,2                    ; 4 bytes per entry (2 words)
+        mov     ax,[music_melody+si]        ; AX = PIT divisor (0 = rest)
+        mov     bx,[music_melody+si+2]      ; BX = length in 30 Hz ticks
+
+        cmp     ax,MUSIC_END_MARKER
+        jne     .play_entry
+        mov     word [note_index],0     ; end of song: start again next tick
+        jmp     .done
+
+.play_entry:
+        dec     bx                      ; this tick already counts as the
+        mov     [note_timer],bx         ; first tick of the note
+        inc     word [note_index]
+        test    ax,ax
+        jz      .rest
+        call    PlayFrequency
+        jmp     .done
+.rest:
+        call    StopSpeaker
+.done:
+        pop     si
+        pop     bx
+        pop     ax
+        ret
+
+; ----------------------------------------------------------------------------
+;  PlayFrequency  -  start a tone on the PC speaker
+;  Input   : AX = 1193180 / frequency in Hz (PIT divisor)
+;  Changes : AX
+; ----------------------------------------------------------------------------
+PlayFrequency:
+        push    ax
+        mov     al,0B6h                 ; channel 2, low+high byte, square wave
+        out     43h,al
+        pop     ax
+        out     42h,al                  ; low byte of the divisor
+        mov     al,ah
+        out     42h,al                  ; high byte of the divisor
+        in      al,61h
+        or      al,03h                  ; bit 0 = gate, bit 1 = speaker on
+        out     61h,al
+        ret
+
+; ----------------------------------------------------------------------------
+;  StopSpeaker  -  mute the PC speaker
+;  Changes : AL
+; ----------------------------------------------------------------------------
+StopSpeaker:
+        in      al,61h
+        and     al,0FCh                 ; clear bits 0 and 1
+        out     61h,al
         ret
 
 ; ============================================================================
@@ -3103,6 +3197,10 @@ bios_acc        dw  0                   ; accumulator for chaining the old IRQ0
 ext_pending     db  0                   ; 1 = previous scan byte was E0h/E1h
 paused          db  0
 
+; ---- music state (Module 10) -------------------------------------------------
+note_index      dw  0                   ; which melody entry plays next
+note_timer      dw  0                   ; 30 Hz ticks left in the current note
+
 ; ---- keyboard: 1 = held, indexed by scan code (Module 7) ------------------
 key_state       times 128 db 0
 p_latch         db  0                   ; edge-detect latches (KeyPressedOnce)
@@ -3268,6 +3366,60 @@ palette_table:
         db  50,19, 3            ; 8 dirt
         db  63,63,63            ; 9  white
         db  38,58,38            ; 10 light green
+
+; ---- Mario theme (intro). Each entry: dw PIT_divisor, length ----------------
+;  divisor = 1193180 / frequency in Hz,  0 = rest,  MUSIC_END_MARKER = loop.
+;  Lengths are written in the old 18.2 Hz units and converted by DUR().
+;  C5=2280 D5=2031 E5=1809 F5=1708 G5=1521 A5=1355 B5=1207
+;  G4=3043 E4=3619 A4=2711 B4=2415 Bb4=2559
+music_melody:
+        ; Intro: E5, E5, (rest), E5, (rest), C5, E5, G5, (rest), G4
+        dw  1809, DUR(2)        ; E5
+        dw  0,    DUR(1)        ; short gap so repeated notes sound distinct
+        dw  1809, DUR(2)        ; E5
+        dw  0,    DUR(2)        ; rest
+        dw  1809, DUR(2)        ; E5
+        dw  0,    DUR(2)        ; rest
+        dw  2280, DUR(2)        ; C5
+        dw  1809, DUR(3)        ; E5
+        dw  0,    DUR(1)        ; gap
+        dw  1521, DUR(4)        ; G5
+        dw  0,    DUR(4)        ; rest
+        dw  3043, DUR(4)        ; G4
+        dw  0,    DUR(4)        ; rest
+
+        ; Main phrase part 1: C5, G4, E4, A4, B4, Bb4, A4
+        dw  2280, DUR(3)        ; C5
+        dw  0,    DUR(2)        ; rest
+        dw  3043, DUR(3)        ; G4
+        dw  0,    DUR(2)        ; rest
+        dw  3619, DUR(4)        ; E4
+        dw  0,    DUR(1)        ; gap
+        dw  2711, DUR(3)        ; A4
+        dw  0,    DUR(1)        ; gap
+        dw  2415, DUR(3)        ; B4
+        dw  0,    DUR(1)        ; gap
+        dw  2559, DUR(2)        ; Bb4
+        dw  2711, DUR(4)        ; A4
+        dw  0,    DUR(1)        ; gap
+
+        ; Main phrase part 2: G4, E5, G5, A5, F5, G5, E5, C5, D5, B4
+        dw  3043, DUR(3)        ; G4
+        dw  1809, DUR(3)        ; E5
+        dw  1521, DUR(3)        ; G5
+        dw  1355, DUR(4)        ; A5
+        dw  0,    DUR(1)        ; gap
+        dw  1708, DUR(2)        ; F5
+        dw  1521, DUR(3)        ; G5
+        dw  0,    DUR(1)        ; gap
+        dw  1809, DUR(3)        ; E5
+        dw  0,    DUR(1)        ; gap
+        dw  2280, DUR(2)        ; C5
+        dw  2031, DUR(2)        ; D5
+        dw  2415, DUR(4)        ; B4
+        dw  0,    DUR(6)        ; end-of-phrase pause
+
+        dw  MUSIC_END_MARKER, 0 ; end marker: song restarts
 
 ; ---- 16x16 Goomba bitmap: brown body, skin-coloured face/teeth ------------
 spr_goomba:
