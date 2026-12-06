@@ -1,203 +1,104 @@
-# Super Mario Engine in 16-bit NASM — 32-Page Retro Edition
+# Super Mario Bros (16-bit x86 NASM DOS Engine)
 
-A side-scrolling platformer in the style of *Super Mario Bros.*, written entirely in **16-bit x86 assembly (NASM)** as a DOS `.COM` program. It runs in VGA Mode 13h (320x200, 256 colours) and has its own keyboard and timer interrupt handlers, an off-screen frame buffer, fixed-point physics, a parallax-scrolling camera, PC-speaker sound with the Super Mario theme, and a title, death, game-over and victory screen.
+**Course:** EL-2003 Computer Organization and Assembly Language (BCS Fall 2026)  
+**Institution:** National University of Computer and Emerging Sciences (FAST-NUCES), Chiniot-Faisalabad Campus  
+**Section:** BCS-A | **Lab Instructor:** Nayab Ayesha  
+**Team Members:**
+- Muhammad Ans Rizwan (`24F-0779`) - Foundation, Video Mode, Graphics Buffer, Physics, and Scenery Modules
+- Hassan Irfan (`24F-0782`) - Keyboard/Timer Interrupts, Collision Engine, and Audio Modules
+- Shaheer Hayat (`24F-0785`) - Enemies/Koopas, Collectibles, 32-Page Level, HUD, and UI/State Screens
 
-Course project for **EL2003 Computer Organization and Assembly Language (COAL)**, FAST University.
+**Repository:** `https://github.com/Anso-Mian/COAL_Project_BCS_A_24F-0779_24F-0782_24F-0785`
 
-| Title screen | Ramps, coins, pipes |
-| --- | --- |
-| ![Title screen](docs/01-title.png) | ![Brick ramp, coins and pipes](docs/02-ramp-and-coins.png) |
+---
 
-| Goombas, a Dark Creeper and floating bricks | Death screen |
-| --- | --- |
-| ![Enemies and floating bricks](docs/03-goombas-and-creeper.png) | ![Death screen](docs/04-death-screen.png) |
+## Overview
 
-| Game over | Victory |
-| --- | --- |
-| ![Game over screen](docs/05-game-over.png) | ![Victory screen](docs/06-victory.png) |
+A 16-bit DOS `.COM` platformer written in pure NASM assembly (`BITS 16`, `CPU 186`, `ORG 100h`) running in VGA Mode 13h (`320x200x256`). Designed to meet the EL-2003 COAL semester project rules across a 32-page (`10,240 px`, `640` tile columns) World 1-1 layout.
 
-## What is new in this version
+### Key Features
+- **Custom Interrupts:** `INT 09h` hardware keyboard scancode handler (`E0h`/`E1h` extended-key aware, zero BIOS delay) and `INT 08h` PIT Channel 0 timer reprogrammed to `30.0 Hz` (`PIT_DIVISOR = 39773`), chained to the original `18.2 Hz` BIOS tick.
+- **Double-Buffered VGA Rendering:** `64,000`-byte off-screen frame buffer allocated at segment `CS + 1000h` (verified against PSP `[0002h]` top-of-memory), copied to `0A000h` via `REP MOVSW` after vertical retrace sync (`3DAh`).
+- **Vibrant 26-Color Palette & 32-Page Scenery:** Blue sky gradient, parallax moving clouds, hills, bushes, brick ground tiles, `21` pipes, `34` indestructible brick walls, `16` stepped brick ramps, `30` breakable bricks, `25` question blocks, `131` world coins, `11` mushroom power-ups, `7`-tile height-scored flagpole (`FLAG_X = 10048`), and end castle (`CASTLE_X = 10112`).
+- **State Machine Dispatch Table:** Jump table (`state_table`) dispatching `STATE_TITLE` (0), `STATE_PLAYING` (1), `STATE_PAUSED` (2), `STATE_DYING` (3), `STATE_LIFE_LOST` (4), `STATE_WIN_SEQUENCE` (5), `STATE_LEVEL_COMPLETE` (6), `STATE_GAME_OVER` (7), and `STATE_EXIT` (8).
+- **Enemies & Combat:** `75` total enemies (`MAX_ACTIVE_ENEMIES = 8` on screen/distance-awake), including Goombas (`0.5 px/f`, flattened `spr_goomba_flat` stomp pose for 30 frames), fast Dark Creepers (`1.0 px/f`), and Koopa Troopas (`0.75 px/f`, turning at edges/pits, turning into kickable stationary/sliding shells at `3 px/f` that bounce off solid geometry and eliminate walking enemies).
+- **Manual-Compliant Scoring & HUD:** 32-bit score (`score_lo` / `score_hi`, clamped at `999,999`) updated via `ADD`/`ADC` in `AddScore` and printed via 32-bit repeated division by 10 (`DrawNumber32Shadow`). Top `16 px` black HUD shows `SCORE`, `COINS` (`100 -> 00` + `1-UP`), `WORLD 1-1`, `TIME` (`300` down to `0` at 1 unit/sec), `LIVES`, and `HEALTH` (two hearts driven by `form`).
+- **Audio Engine:** PC Speaker SFX (`jump`, `coin`, `mushroom`, `brick`, `stomp`, `damage`, `death`, `win`) overriding a non-blocking looping Super Mario theme sequencer (`MusicTick`).
 
-This release turns the earlier 60-tile demo into a full game. Compared with the first version:
+---
 
-| Area | Before | Now |
-| --- | --- | --- |
-| Level length | 960 px (3 screens), later 2400 px | **10,240 px = 32 pages** (one page = one 320 px screen, 640 tiles), with a `PAGE nn/32` read-out |
-| Look and colours | 11 flat colours | **26-colour vibrant palette**, brick-textured ground with grass strip, brick-pattern floating platforms, shaded pipes with rims, a two-tone sky |
-| Background | none | **Moving clouds** (parallax at half camera speed, plus a slow wind drift that keeps them moving even when Mario stands still), green hills and bushes |
-| Obstacles | pipes, 5 floating bricks | **21 pipes**, **34 brick walls / floating brick platforms**, **16 brick staircase ramps**, **15 pits** |
-| Enemies | 3 Goombas | **75 enemies**: 30 Goombas and 45 faster purple **Dark Creepers**, increasing as you advance (see below) |
-| Mushrooms | 1 | **11 mushroom blocks** (up to 4 mushrooms on screen at once) |
-| Coins | coin blocks only | **131 coins lying on the track** plus 14 coin blocks; **100 coins give an extra life** |
-| Sound | none | **PC speaker**: jump and coin beeps, stomp, power-up, hurt, game-over and victory jingles, and the **Super Mario theme** playing during the game |
-| Screens | none (instant restart) | **Start screen** (ENTER to start), **death screen** (remaining lives and score), **game-over screen**, **victory screen** |
-| Jump | slow, floaty | **Faster jump** (launch -8.25 px/frame, gravity 0.5) |
-| End of level | flag only | Flag pole and a **castle** |
+## Build and Run
 
-### The 32 pages
+### Requirements
+- **NASM** (`nasm` 2.x or older lab NASM; all conditional jumps are short `<= 85` bytes or inverted `Jcc` + `jmp near` trampolines, and macro arguments are kept within 1 parameter)
+- **DOSBox** (or MS-DOS / FreeDOS compatible environment)
 
-DOS and Mode 13h have only one 64 KB video page, so "32 pages" here means **32 screen-widths of level**. Page `n` covers world x from `(n-1) x 320` to `n x 320`. The HUD shows the page you are on, and the death, game-over and victory screens report the page you reached. The level is 640 tile columns, stored as one byte per column (`demo_ground_row`: 1 = ground, 0 = pit).
-
-### Obstacles and structures
-
-- **Pipes:** 21, in three heights (2, 3 or 4 tiles). Solid from the top and the sides.
-- **Brick walls and platforms:** 34 structures, 1 to 8 tiles wide and 1 to 4 tiles high. Some are walls you must jump over, others are floating bridges at different heights. The two 11-tile-wide pits are crossed on floating brick stepping stones.
-- **Brick ramps:** 16 staircases of 3, 4 or 5 steps (9 going up, 7 going down), drawn with a bevelled brick tile. Each step is solid.
-- **Pits:** 15, from 2 to 11 tiles wide.
-- **Question blocks:** 25 (11 mushrooms, 14 coins), placed at several heights.
-- **Goal:** a flag pole at x = 10048 and a castle behind it.
-
-### Enemies that scale with progress
-
-| Type | Speed | Count | Where |
-| --- | --- | --- | --- |
-| Goomba (brown) | 1 step every 2nd frame | 30 | from page 1 |
-| Dark Creeper (purple) | 1 step **every** frame (twice as fast) | 45 | first appear on page 9, 5 on page 30 |
-
-The number of enemies per page grows from 1 on page 1 to 5 on page 30, and the share of fast Creepers grows with it, so the game keeps getting harder. Two enemies patrol on raised platforms instead of on the ground. Stomping an enemy gives **+100** and a bounce; touching it from the side hurts Mario.
-
-### Mushrooms and coins
-
-- A mushroom block spawns a mushroom that walks, bounces off walls, pipes and ramps, and falls under gravity. Collecting one makes Small Mario Super (16x32) and gives **+1000**. Up to **4** mushrooms can be active at once.
-- Coins give **+200** each, whether they lie on the track or come out of a block.
-- Every **100 coins** award an **extra life** (maximum 5 lives). A collected coin stays collected after a death, so 145 coins exist in the level (131 on the track and 14 in blocks).
-
-### Sound
-
-Sound uses the PC speaker through PIT channel 2. Nothing blocks the game: the timer interrupt (30 Hz) steps both the sound effects and the music, and a sound effect takes priority over the music while it plays, after which the theme carries on.
-
-| Sound | When |
-| --- | --- |
-| Jump beep (rising C5, G5, C6) | Mario jumps |
-| Coin beep (B5, E6) | any coin; the same sound with the power-up jingle marks an extra life |
-| Stomp | an enemy is stomped |
-| Power-up jingle | mushroom collected |
-| Hurt | Super Mario is hit and shrinks |
-| Game-over jingle | Mario dies |
-| Victory fanfare | the flag is reached |
-| **Super Mario theme** | plays during the game; silent on the title, death, game-over and victory screens and while paused |
-
-The theme is the melody from the supplied snippet (intro riff plus the main phrase twice). The original snippet waits with BIOS delays, which would freeze the game, so its durations (in 55 ms BIOS ticks) are converted to 30 Hz frames with `DUR(n) = (n*30+9)/18` and played note by note from the timer interrupt.
-
-### Screens
-
-- **Start screen:** scenic background with moving clouds, a hill and bush, a question block with bricks, a coin, a Goomba, a pipe and Mario, the "SUPER MARIO / 32-PAGE RETRO EDITION" logo and a prompt. **ENTER** starts the game, **Esc** quits.
-- **Death screen** ("MARIO DOWN!"): **remaining lives** (number and hearts), **score achieved**, coins collected and the page reached. ENTER continues after a short lock so a key press cannot skip it by accident.
-- **Game-over screen:** shown at 0 lives, with the final score, coins and page reached. ENTER returns to the title screen.
-- **Victory screen:** "ALL 32 PAGES CLEARED!" with base score, coins, **time bonus (50 points per second left)**, final score and remaining lives. ENTER returns to the title screen.
-
-## Controls
-
-| Key | Action |
-| --- | --- |
-| Left / Right arrow | Walk |
-| Left Shift (hold) | Run |
-| Space | Jump (hold for a high jump, tap for a small hop; no double jump) |
-| P | Pause / resume (the music stops while paused) |
-| Enter | Start the game, continue on the death screen, return to the title from the end screens |
-| Esc | Quit to DOS from anywhere |
-
-Debug keys that are still in the code: **S** toggles Small/Super Mario and **H** damages Mario as an enemy hit would. Remove them for a final build.
-
-## Rules
-
-- **Lives:** start with 3, maximum 5. You lose one by touching an enemy as Small Mario, falling into a pit, or when the 400-second timer reaches 0. A hit on Super Mario only shrinks him and gives 2 seconds of blinking invulnerability.
-- **After a death:** the death screen appears, then the level restarts from the beginning with the clock reset to 400 s. Enemies and question blocks are reset; score, coins already collected and the coin counter are kept.
-- **Game over:** at 0 lives. The next game starts with 3 lives, no coins and score 0.
-- **Score:** +200 per coin, +100 per stomp, +1000 per mushroom, and a time bonus of 50 points per second left at the flag.
-- **Goal:** reach the flag pole at the end of page 32.
-
-## Build and run
-
-Requirements: [NASM](https://www.nasm.us/) and [DOSBox](https://www.dosbox.com/) (or any DOS machine with VGA).
-
+### Commands
+```bat
+build.bat
 ```
+Or manually:
+```bat
 nasm -f bin mario.asm -o MARIO.COM
 ```
-
-On Windows you can also run `build.bat`. Then start DOSBox, mount the folder and run the program:
-
-```
-mount c C:\path\to\this\folder
+Then inside DOSBox:
+```text
+mount c C:\path\to\mario2
 c:
 MARIO.COM
 ```
 
-The PC-speaker sound needs DOSBox's speaker emulation (on by default). The program restores the original keyboard and timer interrupts, switches the speaker off and restores the text screen when you quit with Esc.
+---
 
-## How it works
+## Controls
 
-The code is a single file organised into modules. The main loop runs once per timer tick (30 per second), so the game speed does not depend on the CPU speed. The title, death, game-over and victory screens run from a top-level `new_session` loop, so the stack is always clean when a new game starts.
+| Key | Scancode | Action |
+|---|---|---|
+| `Up` / `Down` | `48h` / `50h` | Move highlight on Title menu (`START GAME` / `EXIT`) |
+| `Enter` | `1Ch` | Start / confirm / continue on Title, Life-Lost, Level Complete, Game Over screens |
+| `Left` / `Right` | `4Bh` / `4Dh` | Walk left / right (`camera_x` scrolls forward only; left screen wall blocks walking backward off-screen) |
+| `Left Shift` | `2Ah` | Hold to sprint (`MAX_RUN_SPEED`) |
+| `Space` | `39h` | Jump (variable height: releasing early caps upward velocity at `JUMP_CUTOFF_SPEED`) |
+| `P` | `19h` | Pause / Resume gameplay |
+| `Esc` | `01h` | On Title: exit to DOS; during gameplay/pause/end screens: return to Title |
 
-| Module | What it does |
-| --- | --- |
-| Keyboard (`KeyboardISR`) | Replaces INT 09h. Keeps a 128-entry table of held keys so several keys work together. Handles the E0 prefix and ignores the fake-shift codes some keyboards send. |
-| Timer and audio (`TimerISR`) | Replaces INT 08h, reprograms the PIT to 30 Hz, counts game ticks, steps the sound effect (`SfxTick`) and the music (`MusicTick`), and chains to the original handler at about 18.2 Hz so the DOS clock stays correct. |
-| Video | Mode 13h, a custom 26-colour palette, an off-screen buffer in the segment after the program, one `rep movsw` copy to the screen per frame. |
-| Drawing | `DrawSprite` (transparency, mirroring, 16x32 sprites, clipping), `DrawTile16` (fast opaque tile), `FillRect`, an 8x8 font (`DrawTextShadow`, `DrawBigTextShadow`, `DrawNumberShadow`) and `DrawPanelBox` for the framed screens. |
-| Scenery | `DrawClouds` (parallax plus drift), `DrawHillWorld` and `DrawBushWorld` (only drawn where the ground below them is solid), brick `DrawGround`. |
-| Player | Walk, run, friction, braking, jump, gravity, landing, level edges, Small/Super forms, invulnerability blink. |
-| Solid objects | Pipes, walls, ramps and question blocks each have a side check and a vertical check (land on top, bump the underside). |
-| Enemies | Table-driven Goombas and Dark Creepers with patrol limits, per-type speed, stomp test and side-contact test. |
-| Items | Question blocks, up to 4 mushrooms with their own physics, world coins and coin pop-ups, the 100-coin extra life. |
-| HUD | Score, lives (hearts), coins, `PAGE n/32` and time. |
-| Screens | `StartScreen`, `DeathScreen`, `GameOverScreen`, `LevelCompleteScreen`. |
+### Debug / Demo Verification Keys (Active in `STATE_PLAYING`)
+| Key | Scancode | Effect |
+|---|---|---|
+| `S` | `1Fh` | Toggle Mario form between Small (`form = 0`, 1 filled heart) and Super (`form = 1`, 2 filled hearts) |
+| `H` | `23h` | Trigger `DamagePlayer` directly (shrinks Super with 2 s blink invulnerability, or triggers death if Small and not invulnerable) |
+| `T` | `14h` | Set `time_left` to `5` seconds (for testing countdown timeout and time bonus) |
+| `C` | `2Eh` | Set `coin_count` to `99` (collect one more coin to verify `100 -> 00` wrap + `1-UP`) |
 
-### Physics (8.8 fixed point, per frame at 30 fps)
+---
 
-| Constant | Value | Meaning |
-| --- | --- | --- |
-| `WALK_ACCEL` | 0.1875 px | Speed gained per frame while a direction key is held |
-| `FRICTION` | 0.09375 px | Speed lost per frame with no key held |
-| `BRAKE_DECEL` | 0.375 px | Speed lost per frame when pressing the opposite direction |
-| `MAX_WALK_SPEED` / `MAX_RUN_SPEED` | 2.0 / 3.125 px | Speed limits |
-| `GRAVITY` | 0.5 px | Added to vertical speed every frame |
-| `JUMP_START_SPEED` | -8.25 px | Launch speed (about 70 px high, roughly 1.1 s in the air) |
-| `JUMP_CUTOFF_SPEED` | -3.0 px | Upward speed is cut to this when Space is released early |
-| `MAX_FALL_SPEED` | 6.0 px | Terminal fall speed |
-| `STOMP_BOUNCE_SPEED` | -7.0 px | Bounce after stomping an enemy |
+## Memory Layout (.COM Model)
 
-The jump is higher and faster than in the first version; walking and running were sped up as well.
+```text
+CS:0000h - CS:00FFh   DOS PSP (word [0002h] checked for >= CS + 1000h + 0FA0h paragraphs)
+CS:0100h              ORG 100h Code + Data (~26.7 KB total; well inside 64 KB segment limit)
+CS+1000h:0000h        Off-screen Frame Buffer (320 x 200 = 64,000 bytes = 0FA0h paragraphs)
+A000h:0000h           VGA Mode 13h Video RAM
+```
 
-### Editing the level
+*Design note:* Using `CS + 1000h` for the off-screen buffer keeps the code/data footprint inside the `.COM` `64 KB` ceiling cleanly without needing DOS `4Ah`/`48h` MCB resizing boilerplate, while performing a startup PSP `[0002h]` memory check and aborting gracefully with DOS `09h` if insufficient memory is available.
 
-All level data sits in tables at the end of `mario.asm`, so you can change the level without touching the code:
+---
 
-| Table | Contents |
-| --- | --- |
-| `demo_ground_row` | 640 bytes, one per tile column: 1 = ground, 0 = pit |
-| `pipe_x`, `pipe_y`, `pipe_height` | 21 pipes (x and top y in pixels, height in pixels) |
-| `wall_x`, `wall_y`, `wall_w_tiles`, `wall_h_tiles` | 34 brick structures |
-| `ramp_x`, `ramp_y`, `ramp_steps`, `ramp_dir` | 16 staircases (`ramp_dir` 1 = rising to the right, 0 = falling) |
-| `question_start_x`, `_y`, `_content` | 25 question blocks (0 = coin, 1 = mushroom) |
-| `enemy_start_x`, `_y`, `_left`, `_right`, `_type` | 75 enemies (type 0 = Goomba, 1 = Dark Creeper) |
-| `wcoin_x`, `wcoin_y` | 131 coins on the track |
+## Physics & Design Notes vs. Appendix A.5
 
-If you change a count, update the matching constant at the top (`PIPE_COUNT`, `WALL_COUNT`, `RAMP_COUNT`, `QUESTION_COUNT`, `ENEMY_COUNT`, `WCOIN_COUNT`).
+This engine uses `8.8` fixed-point kinematics tuned for `30 Hz` frame pacing (`1 tick = 33.3 ms`):
+- `GRAVITY = 0080h` (`0.50 px/frame^2`), `JUMP_START_SPEED = 0F7C0h` (`-8.25 px/frame`), `JUMP_CUTOFF_SPEED = 0FD00h` (`-3.0 px/frame`), `MAX_FALL_SPEED = 0600h` (`+6.0 px/frame`).
+- Variable jump height, walk/run horizontal inertia (`WALK_ACCEL = 0030h`, `FRICTION = 0018h`, `BRAKE_DECEL = 0060h`), and stomp bounce (`STOMP_BOUNCE_SPEED = 0F900h`, `-7.0 px/frame`) preserve smooth `30 fps` arcade feel rather than rigid integer-only steps.
+- Screen scrolling follows the one-way camera rule: `camera_x` only increases when `x_int >= camera_x + 160` (`max(camera_x, x_int - 160)` clamped to `CAMERA_MAX = 9920`), and `PlayerMoveX` clamps `x_int >= camera_x`.
 
-### Memory
+---
 
-The program is a `.COM` file (one 64 KB segment, loaded at offset 100h) of about 21 KB. The frame buffer is the 64,000-byte block in the segment right after it (`CS + 1000h`), and the program checks at start-up that enough memory is free.
+## Directory Contents
 
-## Notes for developers
-
-- The source uses `CPU 186`, so only 8086/186 instructions are allowed. A conditional jump reaches only 127 bytes, so far branches are written as an inverted condition over a `jmp near`. A build with an older NASM that reports `short jump is out of range` needs the same pattern on the reported line.
-- Every procedure preserves the registers it does not return, and parameters are passed on the stack (`push` the arguments, `call`, and the callee ends with `ret N`).
-- Death is signalled with the `pending_death` flag and handled once per frame in the main loop, not inside the physics code, so the screens never run in the middle of a collision routine.
-- Single-letter names (`_ r s b n y w k c d l o a g e p m z q`) are palette aliases used only to draw the sprite bitmaps in the data section.
-
-## Known limitations
-
-- After a death the level restarts from page 1 (no checkpoints), which is long on a 32-page level.
-- The score is a 16-bit value. A near-perfect run (all coins, all mushrooms, all stomps and a large time bonus) can exceed 65,535 and wrap around.
-- Every death plays the game-over jingle, not only the last one.
-- Stomping or touching enemies uses simple box tests; Mario can overlap pit walls while falling into a pit.
-- A key tapped and released within a single frame (under 33 ms) can be missed.
-- Tested in an emulator only, on a 2.16 NASM build. The screenshots above come from that run. A full playthrough of all 32 pages and real DOSBox timing and sound have not been verified.
-
-## Credits
-
-- Course: EL2003 COAL, FAST University.
-- Sprite art for Mario follows Figure 14 of the course project manual.
-- Theme melody from the supplied PIT-divisor snippet.
-- Developed with assistance from Claude (Anthropic).
+- `mario.asm` - Complete manual-compliant 16-bit NASM source code
+- `build.bat` - Windows/DOS build script (`nasm -f bin mario.asm -o MARIO.COM`)
+- `CHANGES.md` - Detailed change log mapping original code to COAL EL-2003 project rules
+- `TEST_RESULTS.md` - Static verification output and manual §7.7 checklist status
+- `COAL_Project_BCS_A_24F-0779_24F-0782_24F-0785.docx` - Final formatted course project report
+- `docs/` - Reserved for captured DOSBox screenshots

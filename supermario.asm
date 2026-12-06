@@ -1,54 +1,53 @@
 ; ============================================================================
-;  SUPER MARIO ENGINE  -  32-PAGE RETRO EDITION (16-bit NASM, DOS)
+;  SUPER MARIO ENGINE  -  EL2003 COAL Semester Project (16-bit NASM, DOS)
 ;  Mode 13h graphics (320x200x256), custom INT 09h keyboard & INT 08h 30 Hz
-;  timer handlers, off-screen frame buffer, fixed-point physics, 32-page
+;  timer handlers, off-screen frame buffer, 8.8 fixed-point physics, 32-page
 ;  scrolling camera (10,240 px), moving parallax clouds, hills & bushes,
-;  brick-textured ground, brick walls & floating bridges, brick staircase
-;  ramps, green pipes, question blocks, mushrooms, coins, escalating Goombas &
-;  Dark Creepers, goal flagpole & castle, PC speaker SFX + Mario theme song,
-;  Start Screen, Death Screen, Game Over End Screen, and Victory End Screen.
+;  brick-textured ground, indestructible walls & ramps, breakable bricks,
+;  green pipes, question blocks, mushrooms, coins, Goombas, Dark Creepers,
+;  Koopa Troopas & sliding shells, 7-tile height-scored flagpole & castle,
+;  PC speaker SFX + Mario theme, 32-bit score, and state-machine screens.
 ;
 ;  Build :  nasm -f bin mario.asm -o MARIO.COM
-;  Run   :  DOSBox  ->  MARIO.COM
+;  Run   :  DOSBox -> MARIO.COM
 ;
 ;  CONTROLS
 ;      Left / Right arrow ... walk            Left Shift ... run (hold)
+;      Up / Down arrow ...... menu highlight  Enter ........ select / continue
 ;      Space ................ jump (hold = higher, tap = small hop)
-;      P .................... pause / resume   Esc ........... exit to DOS
-;      Enter ................ start game / continue on Death & End screens
-;      S .................... TEST KEY: toggle Small <-> Super Mario
-;      H .................... TEST KEY: hurt (as an enemy hit)
+;      P .................... pause / resume  Esc .......... title / exit DOS
+;      S / H / T / C ........ debug keys (Small/Super, Hurt, Time=5, Coins=99)
 ; ============================================================================
 
 BITS 16
-CPU 186                         ; 8086 + 186 extras (shift by imm, push imm)
-ORG 100h                        ; .COM program: code starts at offset 100h
+CPU 186
+ORG 100h
 
 ; ----------------------------------------------------------------------------
 ;  CONSTANTS
 ; ----------------------------------------------------------------------------
-SCREEN_W            EQU 320     ; Mode 13h width in pixels
-SCREEN_H            EQU 200     ; Mode 13h height in pixels
-SKY_BAND_H          EQU 48      ; deeper upper sky band height
-PLAYFIELD_H         EQU 192     ; 12 tile rows x 16; bottom 8 px black strip
-TILE_SIZE           EQU 16      ; tile and small sprite size in pixels
-VIDEO_SEG           EQU 0A000h  ; VGA graphics memory segment
-FB_PARAGRAPHS       EQU 0FA0h   ; 64000 bytes / 16 = 4000 paragraphs
-FB_WORDS            EQU 32000   ; 64000 bytes / 2 (REP STOSW / MOVSW)
+SCREEN_W            EQU 320
+SCREEN_H            EQU 200
+SKY_BAND_H          EQU 48
+PLAYFIELD_H         EQU 192
+TILE_SIZE           EQU 16
+VIDEO_SEG           EQU 0A000h
+FB_PARAGRAPHS       EQU 0FA0h   ; 64000 / 16
+FB_WORDS            EQU 32000
 
 START_LIVES         EQU 3
-MAX_LIVES           EQU 5
-CONTENT_COIN        EQU 0       ; question block holds a coin
-CONTENT_MUSHROOM    EQU 1       ; question block holds a mushroom
+MAX_LIVES           EQU 99
+CONTENT_COIN        EQU 0
+CONTENT_MUSHROOM    EQU 1
 
-; --- 32-page level geometry (32 * 320 = 10240 px = 640 columns) -----------
+; --- 32-page level geometry (32 * 320 = 10240 px = 640 cols) ----------------
 PAGES_TOTAL         EQU 32
 LEVEL_COLS          EQU 640
-LEVEL_WIDTH_PX      EQU LEVEL_COLS*TILE_SIZE    ; 10240 pixels (32 pages)
-CAMERA_MAX          EQU LEVEL_WIDTH_PX-SCREEN_W ; 9920 = last camera position
-CAMERA_FOLLOW_X     EQU 160                     ; center camera around Mario
+LEVEL_WIDTH_PX      EQU LEVEL_COLS*TILE_SIZE    ; 10240
+CAMERA_MAX          EQU LEVEL_WIDTH_PX-SCREEN_W ; 9920
+CAMERA_FOLLOW_X     EQU 160
 MARIO_MAX_X         EQU LEVEL_WIDTH_PX-TILE_SIZE ; 10224
-GROUND_TOP          EQU 160                     ; y of ground surface = Mario feet
+GROUND_TOP          EQU 160
 START_X             EQU 32
 PIT_Y               EQU 192
 
@@ -59,54 +58,86 @@ PIPE_TOP_HEIGHT     EQU 8
 
 WALL_COUNT          EQU 34
 RAMP_COUNT          EQU 16
+BRICK_COUNT         EQU 30
 QUESTION_COUNT      EQU 25
 ENEMY_COUNT         EQU 75
 WCOIN_COUNT         EQU 131
 MUSHROOM_MAX        EQU 4
+MAX_ACTIVE_ENEMIES  EQU 8
 
+; Flag pole occupies rows 2..8 (y=32..143, 7 tiles) + base block at row 9 (144..159)
 FLAG_X              EQU 10048
-FLAG_Y              EQU 48
+FLAG_Y              EQU 32
+FLAG_BASE_Y         EQU 144
 CASTLE_X            EQU 10112
 CASTLE_Y            EQU 96
 
-START_TIME          EQU 400
+START_TIME          EQU 300
 COIN_SCORE          EQU 200
-STOMP_SCORE         EQU 100
+BRICK_SCORE         EQU 50
 MUSH_SCORE          EQU 1000
+SHELL_KICK_SCORE    EQU 400
+SHELL_KILL_SCORE    EQU 500
+MAX_SCORE_HI        EQU 000Fh   ; 999,999 = 000F423Fh
+MAX_SCORE_LO        EQU 423Fh
+
+; --- game states (jump table indices) ---------------------------------------
+STATE_TITLE         EQU 0
+STATE_PLAYING       EQU 1
+STATE_PAUSED        EQU 2
+STATE_DYING         EQU 3
+STATE_LIFE_LOST     EQU 4
+STATE_WIN_SEQUENCE  EQU 5
+STATE_LEVEL_COMPLETE EQU 6
+STATE_GAME_OVER     EQU 7
+STATE_EXIT          EQU 8
+
+; --- enemy types & states ---------------------------------------------------
+ETYPE_GOOMBA        EQU 0
+ETYPE_CREEPER       EQU 1
+ETYPE_KOOPA         EQU 2
+
+ESTATE_DEAD         EQU 0
+ESTATE_WALK         EQU 1
+ESTATE_FLAT         EQU 2
+ESTATE_SHELL_IDLE   EQU 3
+ESTATE_SHELL_SLIDE  EQU 4
 
 ; --- scan codes -------------------------------------------------------------
 SC_ESC              EQU 01h
-SC_LEFT             EQU 4Bh
-SC_RIGHT            EQU 4Dh
-SC_SPACE            EQU 39h
-SC_LSHIFT           EQU 2Ah
+SC_T                EQU 14h
 SC_P                EQU 19h
+SC_ENTER            EQU 1Ch
 SC_S                EQU 1Fh
 SC_H                EQU 23h
-SC_ENTER            EQU 1Ch
+SC_LSHIFT           EQU 2Ah
+SC_C                EQU 2Eh
+SC_SPACE            EQU 39h
+SC_UP               EQU 48h
+SC_LEFT             EQU 4Bh
+SC_RIGHT            EQU 4Dh
+SC_DOWN             EQU 50h
 
 ; --- snappy 8.8 fixed-point physics (30 fps) --------------------------------
-WALK_ACCEL          EQU 0030h   ;  0.1875 px/f^2
-FRICTION            EQU 0018h   ;  0.09375 px/f^2
-BRAKE_DECEL         EQU 0060h   ;  0.375 px/f^2
-MAX_WALK_SPEED      EQU 0200h   ;  2.0 px/f
-MAX_RUN_SPEED       EQU 0320h   ;  3.125 px/f
-GRAVITY             EQU 0080h   ;  0.50 px/f^2 (fast & punchy)
-JUMP_START_SPEED    EQU 0F7C0h  ; -8.25 px/f (fast launch, ~72 px peak)
-JUMP_CUTOFF_SPEED   EQU 0FD00h  ; -3.0 px/f (short hop cutoff)
+WALK_ACCEL          EQU 0030h
+FRICTION            EQU 0018h
+BRAKE_DECEL         EQU 0060h
+MAX_WALK_SPEED      EQU 0200h
+MAX_RUN_SPEED       EQU 0320h
+GRAVITY             EQU 0080h
+JUMP_START_SPEED    EQU 0F7C0h  ; -8.25 px/f
+JUMP_CUTOFF_SPEED   EQU 0FD00h  ; -3.0 px/f
 MAX_FALL_SPEED      EQU 0600h   ;  6.0 px/f
-STOMP_BOUNCE_SPEED  EQU 0F900h  ; -7.0 px/f bounce on stomp
+STOMP_BOUNCE_SPEED  EQU 0F900h  ; -7.0 px/f
+DEATH_HOP_SPEED     EQU 0F900h  ; -7.0 px/f (~48 px upward hop)
 
-; --- timing -----------------------------------------------------------------
-PIT_DIVISOR         EQU 39773   ; 1193182 Hz / 39773 = 30.0 Hz
-INVULN_FRAMES       EQU 60      ; 2 seconds
-ANIM_FRAMES_SHIFT   EQU 2       ; toggle walk pose every 4 frames
-
-; --- music (30 Hz timer conversion from 18.2 Hz ticks) ----------------------
+; --- timing & music ---------------------------------------------------------
+PIT_DIVISOR         EQU 39773   ; 30.0 Hz
+INVULN_FRAMES       EQU 60      ; 2 s
+ANIM_FRAMES_SHIFT   EQU 2
 %define DUR(n)  (((n)*30+9)/18)
 MUSIC_END_MARKER    EQU 0FFFFh
 
-; --- PIT note divisors (1193180 / Hz) ---------------------------------------
 N_C4                EQU 4560
 N_D4                EQU 4063
 N_E4                EQU 3619
@@ -126,20 +157,18 @@ N_C6                EQU 1140
 N_E6                EQU 905
 N_RST               EQU 0
 
-; --- sprite flags -----------------------------------------------------------
+; --- sprite flags, poses & facing -------------------------------------------
 SPR_MIRROR          EQU 1
 SPR_HIDE            EQU 2
 SPR_TALL            EQU 4
-
-; --- poses & facing ---------------------------------------------------------
 POSE_STAND          EQU 0
 POSE_RUN            EQU 1
 POSE_JUMP           EQU 2
 FACING_RIGHT        EQU 0
 FACING_LEFT         EQU 1
 
-; --- vibrant 26-color VGA palette -------------------------------------------
-C_BLACK             EQU 0       ; transparent inside DrawSprite
+; --- 26-color VGA palette ---------------------------------------------------
+C_BLACK             EQU 0
 C_SKY               EQU 1
 C_RED               EQU 2
 C_SKIN              EQU 3
@@ -150,25 +179,23 @@ C_GRASS             EQU 7
 C_DIRT              EQU 8
 C_WHITE             EQU 9
 C_LGREEN            EQU 10
-C_OUTLINE           EQU 11      ; solid near-black outline inside sprites
-C_CLOUD_SHADE       EQU 12      ; cool cyan cloud shadow
-C_DGREEN            EQU 13      ; deep hill & pipe shadow green
-C_HILL_DOT          EQU 14      ; dark hill spot green
-C_BRICK_LT          EQU 15      ; bright brick bevel highlight
-C_BRICK_DK          EQU 16      ; deep brick mortar & shadow
-C_GOLD_DK           EQU 17      ; warm amber shadow
-C_DARK_BG           EQU 18      ; rich midnight navy panel background
-C_CRIMSON           EQU 19      ; deep crimson accent
-C_PURPLE            EQU 20      ; fast dark creeper body
-C_MAGENTA           EQU 21      ; fast dark creeper highlight
-C_CYAN              EQU 22      ; electric cyan UI highlight
-C_SKY_TOP           EQU 23      ; deeper upper sky band
-C_GRAY              EQU 24      ; castle stone gray
-C_DGRAY             EQU 25      ; castle mortar / used block dark gray
-
+C_OUTLINE           EQU 11
+C_CLOUD_SHADE       EQU 12
+C_DGREEN            EQU 13
+C_HILL_DOT          EQU 14
+C_BRICK_LT          EQU 15
+C_BRICK_DK          EQU 16
+C_GOLD_DK           EQU 17
+C_DARK_BG           EQU 18
+C_CRIMSON           EQU 19
+C_PURPLE            EQU 20
+C_MAGENTA           EQU 21
+C_CYAN              EQU 22
+C_SKY_TOP           EQU 23
+C_GRAY              EQU 24
+C_DGRAY             EQU 25
 PALETTE_COUNT       EQU 26
 
-; --- short names for pixel art readability ----------------------------------
 _                   EQU C_BLACK
 r                   EQU C_RED
 s                   EQU C_SKIN
@@ -190,12 +217,15 @@ z                   EQU C_GRAY
 q                   EQU C_DGRAY
 
 ; ============================================================================
-;  PROGRAM ENTRY
+;  PROGRAM ENTRY & STATE MACHINE DISPATCHER
 ; ============================================================================
+; Name    : start
+; Purpose : Initialize frame buffer, interrupts, VGA Mode 13h, and run main loop.
+; Inputs  : None (DOS .COM entry at 100h)
+; Outputs : Exits cleanly to DOS via exit_game
+; Changes : All registers during initialization
 start:
         cld
-
-        ; Reserve 64 KB off-screen frame buffer directly after .COM segment
         mov     ax,cs
         add     ax,1000h
         mov     [fb_seg],ax
@@ -211,31 +241,16 @@ start:
         call    InstallKeyboard
         call    InstallTimer
         call    SetVideoMode13
-
-; ----------------------------------------------------------------------------
-;  Title -> Game -> Death/End loop (clean stack at top level!)
-; ----------------------------------------------------------------------------
-new_session:
-        mov     byte [music_enabled],0
-        mov     byte [sfx_active],0
-        call    StopSpeaker
-
-        call    StartScreen             ; AL = 1 if ESC pressed, 0 if ENTER
-        test    al,al
-        jz      .begin_game
-        jmp     near exit_game
-
-.begin_game:
-        call    RestartGame
-        mov     word [note_index],0
-        mov     word [note_timer],0
-        mov     byte [music_enabled],1
+        mov     byte [game_state],STATE_TITLE
+        mov     byte [menu_sel],0
         mov     ax,[tick_count]
         mov     [last_tick],ax
 
-; ============================================================================
-;  MAIN GAME LOOP (30 Hz)
-; ============================================================================
+; Name    : main_loop
+; Purpose : Wait for 30 Hz timer tick and jump to current state handler.
+; Inputs  : game_state, tick_count
+; Outputs : None
+; Changes : AX, BX
 main_loop:
 .wait_for_tick:
         hlt
@@ -244,161 +259,21 @@ main_loop:
         je      .wait_for_tick
         mov     [last_tick],ax
 
-        ; ---- ESC exits cleanly to DOS --------------------------------------
-        cmp     byte [key_state+SC_ESC],0
-        je      .no_esc
-        jmp     near exit_game
-.no_esc:
-
-        ; ---- P toggles pause -----------------------------------------------
-        push    word SC_P
-        push    word p_latch
-        call    KeyPressedOnce
-        test    al,al
-        jz      .pause_checked
-        xor     byte [paused],1
-.pause_checked:
-        cmp     byte [paused],0
-        je      .do_update
-        jmp     near .draw_frame
-
-.do_update:
-        ; ---- TEST KEY S: toggle Small / Super Mario ------------------------
-        push    word SC_S
-        push    word s_latch
-        call    KeyPressedOnce
-        test    al,al
-        jz      .s_done
-        xor     byte [form],1
-        mov     al,[form]
-        inc     al
-        mov     [hp],al
-.s_done:
-
-        ; ---- TEST KEY H: simulate enemy hit --------------------------------
-        push    word SC_H
-        push    word h_latch
-        call    KeyPressedOnce
-        test    al,al
-        jz      .h_done
-        call    PlayerHurt
-.h_done:
-
-        ; ---- Horizontal movement & horizontal solid collisions -------------
-        call    PlayerApplyGravity
-        call    PlayerHandleInput
-        call    PlayerMoveX
-        call    PipeCollisionSide
-        call    WallCollisionSide
-        call    RampCollisionSide
-        call    QuestionCollisionSide
-
-        ; ---- Check flag finish ---------------------------------------------
-        call    CheckFlag
-        cmp     byte [level_complete],1
-        jne     .continue_y
-        jmp     near .handle_victory
-
-.continue_y:
-        ; ---- Vertical movement & vertical solid collisions -----------------
-        call    PlayerMoveY
-        cmp     byte [pending_death],0
-        je      .not_pit_dead
-        jmp     near .handle_death
-
-.not_pit_dead:
-        call    PipeCollisionVert
-        call    WallCollisionVert
-        call    RampCollisionVert
-        call    QuestionCollisionVert
-
-        ; ---- Entities, coins, camera, timers, enemies ----------------------
-        call    CoinUpdate
-        call    WorldCoinUpdate
-        call    MushroomUpdate
-        call    CameraUpdate
-        call    PlayerUpdateTimers
-        call    UpdateLevelTime
-        cmp     byte [pending_death],0
-        je      .not_time_dead
-        jmp     near .handle_death
-
-.not_time_dead:
-        call    EnemyUpdate
-        cmp     byte [pending_death],0
-        jne     .handle_death
-        jmp     near .draw_frame
-
-.handle_death:
-        mov     byte [pending_death],0
-        mov     byte [music_enabled],0
-        call    StopSpeaker
-        mov     si,sfx_gameover
-        call    PlaySfx
-
-        dec     byte [lives]
-        jnz     .show_death_screen
-
-        ; All lives lost -> Game Over End Screen -> Title Screen
-        call    GameOverScreen
-        test    al,al
-        jz      .back_to_title
-        jmp     near exit_game
-.back_to_title:
-        jmp     near new_session
-
-.show_death_screen:
-        call    DeathScreen
-        test    al,al
-        jz      .respawn_now
-        jmp     near exit_game
-.respawn_now:
-        call    RespawnLevel
-        mov     word [note_index],0
-        mov     word [note_timer],0
-        mov     byte [music_enabled],1
-        mov     ax,[tick_count]
-        mov     [last_tick],ax
-        jmp     near .draw_frame
-
-.handle_victory:
-        mov     byte [music_enabled],0
-        call    StopSpeaker
-        mov     si,sfx_win
-        call    PlaySfx
-        call    LevelCompleteScreen
-        test    al,al
-        jz      .victory_to_title
-        jmp     near exit_game
-.victory_to_title:
-        jmp     near new_session
-
-.draw_frame:
-        call    ClearFrame
-        call    DrawClouds
-        call    DrawScenery
-        call    DrawGround
-        call    DrawGoalCastle
-        call    PipeDraw
-        call    WallDraw
-        call    RampDraw
-        call    QuestionBlockDraw
-        call    CoinDraw
-        call    WorldCoinDraw
-        call    MushroomDraw
-        call    EnemyDraw
-        call    DrawPlayer
-        call    DrawLives
-        call    DrawHUD
-        cmp     byte [paused],0
-        je      .present_now
-        call    DrawPauseBanner
-.present_now:
-        call    PresentFrame
-        jmp     near main_loop
+        mov     bl,[game_state]
+        xor     bh,bh
+        cmp     bl,STATE_EXIT
+        jbe     .valid_state
+        mov     bl,STATE_TITLE
+.valid_state:
+        shl     bx,1
+        jmp     [state_table+bx]
 
 ; ----------------------------------------------------------------------------
-;  Single clean exit path to DOS
+; Name    : exit_game
+; Purpose : Restore timer, PC speaker, keyboard vector, text mode, and exit.
+; Inputs  : old_timer, old_kb_off, old_kb_seg
+; Outputs : Returns to DOS with exit code 0
+; Changes : AX
 ; ----------------------------------------------------------------------------
 exit_game:
         call    RemoveTimer
@@ -410,8 +285,397 @@ exit_game:
         int     21h
 
 ; ============================================================================
+;                       STATE HANDLERS (JUMP TABLE)
+; ============================================================================
+
+; Name    : StateTitle
+; Purpose : Render title menu; Up/Down selects START/EXIT; Enter/Esc acts.
+; Inputs  : key_state, menu_sel
+; Outputs : Updates game_state, menu_sel
+; Changes : AX, BX, DX
+StateTitle:
+        mov     byte [music_enabled],0
+        mov     byte [sfx_active],0
+        call    StopSpeaker
+        mov     word [camera_x],0
+
+        push    word SC_ESC
+        push    word esc_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .chk_up
+        mov     byte [game_state],STATE_EXIT
+        jmp     near main_loop
+
+.chk_up:
+        push    word SC_UP
+        push    word up_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .chk_down
+        mov     byte [menu_sel],0
+.chk_down:
+        push    word SC_DOWN
+        push    word down_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .chk_enter
+        mov     byte [menu_sel],1
+.chk_enter:
+        push    word SC_ENTER
+        push    word enter_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .draw
+        cmp     byte [menu_sel],0
+        je      .start_game
+        mov     byte [game_state],STATE_EXIT
+        jmp     near main_loop
+.start_game:
+        call    RestartGame
+        mov     word [note_index],0
+        mov     word [note_timer],0
+        mov     byte [music_enabled],1
+        mov     byte [game_state],STATE_PLAYING
+        jmp     near main_loop
+
+.draw:
+        call    DrawTitleFrame
+        call    PresentFrame
+        jmp     near main_loop
+
+; Name    : StatePlaying
+; Purpose : Run one frame of gameplay, physics, collisions, enemies, and draw.
+; Inputs  : key_state, hero/world state
+; Outputs : Updates world state and game_state
+; Changes : AX, SI
+StatePlaying:
+        push    word SC_ESC
+        push    word esc_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .chk_pause
+        mov     byte [music_enabled],0
+        call    StopSpeaker
+        mov     byte [game_state],STATE_TITLE
+        jmp     near main_loop
+
+.chk_pause:
+        push    word SC_P
+        push    word p_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .chk_debug
+        mov     byte [paused],1
+        call    StopSpeaker
+        mov     byte [game_state],STATE_PAUSED
+        jmp     near main_loop
+
+.chk_debug:
+        ; Debug S: toggle Small <-> Super Mario
+        push    word SC_S
+        push    word s_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .dbg_h
+        xor     byte [form],1
+        mov     al,[form]
+        inc     al
+        mov     [hp],al
+.dbg_h:
+        ; Debug H: hurt Mario
+        push    word SC_H
+        push    word h_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .dbg_t
+        call    PlayerHurt
+.dbg_t:
+        ; Debug T: set clock to 5 seconds
+        push    word SC_T
+        push    word t_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .dbg_c
+        mov     word [time_left],5
+.dbg_c:
+        ; Debug C: set coins counter to 99
+        push    word SC_C
+        push    word c_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .run_frame
+        mov     word [coin_count],99
+
+.run_frame:
+        call    PlayerApplyGravity
+        call    PlayerHandleInput
+        call    PlayerMoveX
+        call    PipeCollisionSide
+        call    WallCollisionSide
+        call    RampCollisionSide
+        call    BrickCollisionSide
+        call    QuestionCollisionSide
+
+        call    CheckFlag
+        cmp     byte [game_state],STATE_PLAYING
+        je      .cont_y
+        jmp     near .render_only
+.cont_y:
+        call    PlayerMoveY
+        cmp     byte [game_state],STATE_PLAYING
+        je      .cont_col
+        jmp     near .render_only
+.cont_col:
+        call    PipeCollisionVert
+        call    WallCollisionVert
+        call    RampCollisionVert
+        call    BrickCollisionVert
+        call    QuestionCollisionVert
+
+        call    CoinUpdate
+        call    WorldCoinUpdate
+        call    MushroomUpdate
+        call    UpdateLevelTime
+        cmp     byte [game_state],STATE_PLAYING
+        je      .cont_en
+        jmp     near .render_only
+.cont_en:
+        call    EnemyUpdate
+        cmp     byte [game_state],STATE_PLAYING
+        je      .cont_cam
+        jmp     near .render_only
+.cont_cam:
+        call    CameraUpdate
+        call    PlayerUpdateTimers
+
+.render_only:
+        call    DrawWorldFrame
+        call    PresentFrame
+        jmp     near main_loop
+
+; Name    : StatePaused
+; Purpose : Keep world visible with PAUSED banner; P resumes, Esc returns to Title.
+; Inputs  : key_state
+; Outputs : Updates game_state, paused
+; Changes : AL
+StatePaused:
+        push    word SC_ESC
+        push    word esc_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .chk_p
+        mov     byte [paused],0
+        mov     byte [music_enabled],0
+        call    StopSpeaker
+        mov     byte [game_state],STATE_TITLE
+        jmp     near main_loop
+.chk_p:
+        push    word SC_P
+        push    word p_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .draw
+        mov     byte [paused],0
+        mov     byte [game_state],STATE_PLAYING
+        jmp     near main_loop
+.draw:
+        call    DrawWorldFrame
+        call    DrawPauseBanner
+        call    PresentFrame
+        jmp     near main_loop
+
+; Name    : StateDying
+; Purpose : Play ~1.5 s death hop/fall animation with frozen world, then transition.
+; Inputs  : death_timer, lives
+; Outputs : Updates y_int, vel_y, lives, game_state
+; Changes : AX
+StateDying:
+        call    PlayerApplyGravity
+        mov     ax,[vel_y]
+        add     [y_frac],al
+        mov     al,ah
+        cbw
+        adc     [y_int],ax
+
+        call    DrawWorldFrame
+        call    PresentFrame
+
+        dec     byte [death_timer]
+        jnz     .stay
+        dec     byte [lives]
+        jz      .no_lives
+        mov     byte [life_timer],60
+        mov     byte [game_state],STATE_LIFE_LOST
+        jmp     near main_loop
+.no_lives:
+        mov     byte [game_state],STATE_GAME_OVER
+.stay:
+        jmp     near main_loop
+
+; Name    : StateLifeLost
+; Purpose : Show Life-Lost screen for ~2 s (or Enter), then respawn level.
+; Inputs  : life_timer, lives
+; Outputs : Calls RespawnLevel and sets STATE_PLAYING
+; Changes : AL
+StateLifeLost:
+        call    DrawLifeLostFrame
+        call    PresentFrame
+
+        push    word SC_ENTER
+        push    word enter_latch
+        call    KeyPressedOnce
+        test    al,al
+        jnz     .respawn
+
+        dec     byte [life_timer]
+        jnz     .stay
+.respawn:
+        call    RespawnLevel
+        mov     word [note_index],0
+        mov     word [note_timer],0
+        mov     byte [music_enabled],1
+        mov     byte [game_state],STATE_PLAYING
+.stay:
+        jmp     near main_loop
+
+; Name    : StateWinSequence
+; Purpose : Slide Mario down flag pole (~1 s), walk to castle (~1 s), then finish.
+; Inputs  : win_timer, y_int, x_int
+; Outputs : Updates x_int, y_int, game_state
+; Changes : AX, BX
+StateWinSequence:
+        cmp     byte [win_timer],30
+        jbe     .walk_phase
+        ; Phase 1: slide down pole to FLAG_BASE_Y
+        cmp     word [y_int],FLAG_BASE_Y
+        jae     .tick
+        add     word [y_int],3
+        cmp     word [y_int],FLAG_BASE_Y
+        jbe     .tick
+        mov     word [y_int],FLAG_BASE_Y
+        jmp     .tick
+.walk_phase:
+        mov     word [y_int],GROUND_TOP
+        mov     byte [on_ground],1
+        mov     byte [facing],FACING_RIGHT
+        inc     byte [anim_counter]
+        mov     al,[anim_counter]
+        shr     al,2
+        and     al,1
+        mov     [run_frame],al
+        cmp     word [x_int],CASTLE_X+24
+        jae     .tick
+        add     word [x_int],2
+.tick:
+        call    CameraUpdate
+        call    DrawWorldFrame
+        call    PresentFrame
+        dec     byte [win_timer]
+        jnz     .stay
+
+        ; Add time bonus = time_left * 50 via AddScore
+        mov     ax,[score_lo]
+        mov     [base_score_lo],ax
+        mov     ax,[score_hi]
+        mov     [base_score_hi],ax
+        mov     ax,[time_left]
+        mov     bx,50
+        mul     bx
+        mov     [time_bonus],ax
+        push    ax
+        call    AddScore
+        mov     byte [game_state],STATE_LEVEL_COMPLETE
+.stay:
+        jmp     near main_loop
+
+; Name    : StateLevelComplete
+; Purpose : Show Level Complete screen with time bonus; Enter/Esc returns to Title.
+; Inputs  : key_state, score_lo/hi, coin_count, time_left
+; Outputs : Sets game_state = STATE_TITLE
+; Changes : AL
+StateLevelComplete:
+        call    DrawLevelCompleteFrame
+        call    PresentFrame
+        push    word SC_ENTER
+        push    word enter_latch
+        call    KeyPressedOnce
+        test    al,al
+        jnz     .to_title
+        push    word SC_ESC
+        push    word esc_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .stay
+.to_title:
+        mov     byte [game_state],STATE_TITLE
+.stay:
+        jmp     near main_loop
+
+; Name    : StateGameOver
+; Purpose : Show Game Over screen with final score; Enter/Esc returns to Title.
+; Inputs  : key_state, score_lo/hi, coin_count
+; Outputs : Sets game_state = STATE_TITLE
+; Changes : AL
+StateGameOver:
+        call    DrawGameOverFrame
+        call    PresentFrame
+        push    word SC_ENTER
+        push    word enter_latch
+        call    KeyPressedOnce
+        test    al,al
+        jnz     .to_title
+        push    word SC_ESC
+        push    word esc_latch
+        call    KeyPressedOnce
+        test    al,al
+        jz      .stay
+.to_title:
+        mov     byte [game_state],STATE_TITLE
+.stay:
+        jmp     near main_loop
+
+; Name    : StateExit
+; Purpose : Jump to clean DOS exit.
+; Inputs  : None
+; Outputs : None
+; Changes : None
+StateExit:
+        jmp     near exit_game
+
+; Name    : DrawWorldFrame
+; Purpose : Draw sky, clouds, hills/bushes, ground, castle, obstacles, entities, HUD.
+; Inputs  : All world/entity/player variables
+; Outputs : Updates off-screen frame buffer
+; Changes : None
+DrawWorldFrame:
+        call    ClearFrame
+        call    DrawClouds
+        call    DrawScenery
+        call    DrawGround
+        call    DrawGoalCastle
+        call    PipeDraw
+        call    WallDraw
+        call    RampDraw
+        call    BrickDraw
+        call    QuestionBlockDraw
+        call    CoinDraw
+        call    WorldCoinDraw
+        call    MushroomDraw
+        call    EnemyDraw
+        call    DrawPlayer
+        call    DrawHUD
+        ret
+
+; ============================================================================
 ;                       KEYBOARD HANDLER (INT 09h)
 ; ============================================================================
+
+; Name    : KeyboardISR
+; Purpose : Hardware IRQ1 handler maintaining 128-byte key_state table.
+; Inputs  : Port 60h scan code
+; Outputs : key_state, last_dir, ext_pending
+; Changes : None (all registers restored, IRET)
 KeyboardISR:
         push    ax
         push    bx
@@ -421,9 +685,12 @@ KeyboardISR:
 
         in      al,60h
         cmp     al,0E0h
-        je      .got_prefix
+        je      .prefix_near
         cmp     al,0E1h
-        je      .got_prefix
+        jne     .no_prefix
+.prefix_near:
+        jmp     near .got_prefix
+.no_prefix:
 
         mov     ah,[ext_pending]
         mov     byte [ext_pending],0
@@ -440,7 +707,6 @@ KeyboardISR:
 .real_key:
         test    al,80h
         jnz     .key_released
-
         mov     byte [key_state+bx],1
         cmp     bl,SC_LEFT
         jne     .check_right
@@ -451,14 +717,11 @@ KeyboardISR:
         jne     .send_eoi
         mov     byte [last_dir],FACING_RIGHT
         jmp     .send_eoi
-
 .key_released:
         mov     byte [key_state+bx],0
         jmp     .send_eoi
-
 .got_prefix:
         mov     byte [ext_pending],1
-
 .send_eoi:
         mov     al,20h
         out     20h,al
@@ -467,6 +730,11 @@ KeyboardISR:
         pop     ax
         iret
 
+; Name    : InstallKeyboard
+; Purpose : Save original INT 09h vector and install KeyboardISR.
+; Inputs  : None
+; Outputs : old_kb_off, old_kb_seg
+; Changes : None
 InstallKeyboard:
         push    ax
         push    bx
@@ -485,6 +753,11 @@ InstallKeyboard:
         pop     ax
         ret
 
+; Name    : RemoveKeyboard
+; Purpose : Restore original INT 09h vector on exit.
+; Inputs  : old_kb_off, old_kb_seg
+; Outputs : None
+; Changes : None
 RemoveKeyboard:
         push    ax
         push    dx
@@ -498,7 +771,11 @@ RemoveKeyboard:
         pop     ax
         ret
 
-; KeyPressedOnce(scancode, latch_addr) -> AL = 1 on rising edge
+; Name    : KeyPressedOnce
+; Purpose : Edge-detect a key press (returns AL=1 only on initial press frame).
+; Inputs  : Stack [bp+6]=scancode, [bp+4]=latch address
+; Outputs : AL = 1 if newly pressed, else 0
+; Changes : AL
 KeyPressedOnce:
         push    bp
         mov     bp,sp
@@ -523,8 +800,14 @@ KeyPressedOnce:
         ret     4
 
 ; ============================================================================
-;                       TIMER (INT 08h, 30 Hz) & AUDIO
+;                       TIMER (INT 08h, 30 Hz) & PC SPEAKER AUDIO
 ; ============================================================================
+
+; Name    : TimerISR
+; Purpose : 30 Hz IRQ0 handler updating tick_count, SFX, music, and BIOS clock.
+; Inputs  : None
+; Outputs : tick_count, anim_global, bios_acc
+; Changes : None
 TimerISR:
         push    ax
         push    ds
@@ -549,6 +832,11 @@ TimerISR:
         pop     ax
         iret
 
+; Name    : InstallTimer
+; Purpose : Save old INT 08h vector, install TimerISR, set PIT channel 0 to 30 Hz.
+; Inputs  : None
+; Outputs : old_timer
+; Changes : None
 InstallTimer:
         push    ax
         push    bx
@@ -575,6 +863,11 @@ InstallTimer:
         pop     ax
         ret
 
+; Name    : RemoveTimer
+; Purpose : Restore original INT 08h vector and 18.2 Hz PIT rate.
+; Inputs  : old_timer
+; Outputs : None
+; Changes : None
 RemoveTimer:
         push    ax
         push    dx
@@ -595,19 +888,21 @@ RemoveTimer:
         pop     ax
         ret
 
-; ----------------------------------------------------------------------------
-;  PlaySfx - Start a priority PC speaker sound effect (SI = table address)
-; ----------------------------------------------------------------------------
+; Name    : PlaySfx
+; Purpose : Start priority PC speaker sound effect table.
+; Inputs  : SI = address of SFX table
+; Outputs : sfx_active, sfx_ptr, sfx_timer
+; Changes : None
 PlaySfx:
         push    ax
         push    bx
         push    si
         pushf
         cli
-        mov     ax,[si]                 ; first divisor
+        mov     ax,[si]
         cmp     ax,MUSIC_END_MARKER
         je      .empty
-        mov     bx,[si+2]               ; first duration
+        mov     bx,[si+2]
         add     si,4
         mov     [sfx_ptr],si
         dec     bx
@@ -629,9 +924,11 @@ PlaySfx:
         pop     ax
         ret
 
-; ----------------------------------------------------------------------------
-;  SfxTick - Step active SFX inside TimerISR
-; ----------------------------------------------------------------------------
+; Name    : SfxTick
+; Purpose : Advance active sound effect by one 30 Hz tick.
+; Inputs  : sfx_active, sfx_ptr, sfx_timer
+; Outputs : Updates speaker & sfx state
+; Changes : None
 SfxTick:
         push    ax
         push    bx
@@ -668,23 +965,27 @@ SfxTick:
         pop     ax
         ret
 
-; ----------------------------------------------------------------------------
-;  MusicTick - Step Super Mario theme inside TimerISR (yields to SFX)
-; ----------------------------------------------------------------------------
+; Name    : MusicTick
+; Purpose : Advance Mario theme song by one 30 Hz tick; yields speaker to SFX.
+; Inputs  : music_enabled, paused, note_index, note_timer
+; Outputs : Speaker tone or silence
+; Changes : None
 MusicTick:
         push    ax
         push    bx
         push    si
         cmp     byte [music_enabled],0
-        je      .muted
+        jne     .chk_paused
+        jmp     near .muted
+.chk_paused:
         cmp     byte [paused],0
-        jne     .muted
-
+        je      .chk_timer
+        jmp     near .muted
+.chk_timer:
         cmp     word [note_timer],0
         jle     .load_next
         dec     word [note_timer]
         jmp     .done
-
 .load_next:
         mov     si,[note_index]
         shl     si,2
@@ -694,13 +995,12 @@ MusicTick:
         jne     .play_note
         mov     word [note_index],0
         jmp     .done
-
 .play_note:
         dec     bx
         mov     [note_timer],bx
         inc     word [note_index]
         cmp     byte [sfx_active],0
-        jne     .done                   ; let active SFX own the speaker
+        jne     .done
         test    ax,ax
         jz      .rest
         call    PlayFrequency
@@ -708,7 +1008,6 @@ MusicTick:
 .rest:
         call    StopSpeaker
         jmp     .done
-
 .muted:
         cmp     byte [sfx_active],0
         jne     .done
@@ -719,6 +1018,11 @@ MusicTick:
         pop     ax
         ret
 
+; Name    : PlayFrequency
+; Purpose : Program PIT Channel 2 and enable PC speaker gate.
+; Inputs  : AX = PIT divisor
+; Outputs : Speaker hardware
+; Changes : AX
 PlayFrequency:
         push    ax
         mov     al,0B6h
@@ -732,6 +1036,11 @@ PlayFrequency:
         out     61h,al
         ret
 
+; Name    : StopSpeaker
+; Purpose : Silence PC speaker via port 61h.
+; Inputs  : None
+; Outputs : Speaker hardware
+; Changes : AL
 StopSpeaker:
         in      al,61h
         and     al,0FCh
@@ -739,8 +1048,14 @@ StopSpeaker:
         ret
 
 ; ============================================================================
-;                       VIDEO, FRAME BUFFER & DRAWING PRIMITIVES
+;                       VIDEO & DRAWING PRIMITIVES
 ; ============================================================================
+
+; Name    : SetVideoMode13
+; Purpose : Switch to VGA 320x200x256 Mode 13h and load 26-color palette.
+; Inputs  : palette_table
+; Outputs : Video hardware
+; Changes : None
 SetVideoMode13:
         push    ax
         push    bx
@@ -763,7 +1078,11 @@ SetVideoMode13:
         pop     ax
         ret
 
-; ClearFrame: two-tone sky + bottom black HUD strip
+; Name    : ClearFrame
+; Purpose : Fill off-screen buffer with two-tone sky, black HUD strip, bottom strip.
+; Inputs  : fb_seg
+; Outputs : Frame buffer
+; Changes : None
 ClearFrame:
         push    ax
         push    cx
@@ -771,8 +1090,11 @@ ClearFrame:
         push    es
         mov     es,[fb_seg]
         xor     di,di
+        xor     ax,ax
+        mov     cx,(16*SCREEN_W)/2      ; top 16 px black HUD strip
+        rep     stosw
         mov     ax,(C_SKY_TOP<<8)|C_SKY_TOP
-        mov     cx,(SKY_BAND_H*SCREEN_W)/2
+        mov     cx,((SKY_BAND_H-16)*SCREEN_W)/2
         rep     stosw
         mov     ax,(C_SKY<<8)|C_SKY
         mov     cx,((PLAYFIELD_H-SKY_BAND_H)*SCREEN_W)/2
@@ -786,7 +1108,11 @@ ClearFrame:
         pop     ax
         ret
 
-; ClearBufferColor(AL = color index) - fill entire 320x200 frame buffer
+; Name    : ClearBufferColor
+; Purpose : Fill entire 320x200 frame buffer with color AL.
+; Inputs  : AL = color index
+; Outputs : Frame buffer
+; Changes : None
 ClearBufferColor:
         push    ax
         push    cx
@@ -803,6 +1129,11 @@ ClearBufferColor:
         pop     ax
         ret
 
+; Name    : PresentFrame
+; Purpose : Copy 64,000-byte frame buffer to VGA video memory 0A000h.
+; Inputs  : fb_seg
+; Outputs : Video memory
+; Changes : None
 PresentFrame:
         push    ax
         push    cx
@@ -826,7 +1157,11 @@ PresentFrame:
         pop     ax
         ret
 
-; FillRect(x, y, w, h, colour)
+; Name    : FillRect
+; Purpose : Draw clipped solid rectangle into off-screen frame buffer.
+; Inputs  : Stack [bp+12]=x, [bp+10]=y, [bp+8]=w, [bp+6]=h, [bp+4]=color
+; Outputs : Frame buffer
+; Changes : None
 FillRect:
         push    bp
         mov     bp,sp
@@ -855,8 +1190,9 @@ FillRect:
         sub     cx,ax
 .right_ok:
         test    cx,cx
-        jle     .done
-
+        jg      .w_ok
+        jmp     near .done
+.w_ok:
         test    bx,bx
         jns     .top_ok
         add     dx,bx
@@ -899,21 +1235,21 @@ FillRect:
         pop     bp
         ret     10
 
-; DrawPanelBox(x, y, w, h, bg_col, border_outer, border_inner)
-; Draws a double-framed retro UI panel cleanly into fb_seg
+; Name    : DrawPanelBox
+; Purpose : Draw double-bordered UI panel box into frame buffer.
+; Inputs  : Stack [bp+16]=x,[bp+14]=y,[bp+12]=w,[bp+10]=h,[bp+8]=bg,[bp+6]=out,[bp+4]=in
+; Outputs : Frame buffer
+; Changes : None
 DrawPanelBox:
         push    bp
         mov     bp,sp
         push    ax
-        push    bx
-        ; outer border
         push    word [bp+16]
         push    word [bp+14]
         push    word [bp+12]
         push    word [bp+10]
         push    word [bp+6]
         call    FillRect
-        ; inner highlight rim (+2, +2, w-4, h-4)
         mov     ax,[bp+16]
         add     ax,2
         push    ax
@@ -928,7 +1264,6 @@ DrawPanelBox:
         push    ax
         push    word [bp+4]
         call    FillRect
-        ; inner panel fill (+4, +4, w-8, h-8)
         mov     ax,[bp+16]
         add     ax,4
         push    ax
@@ -943,12 +1278,15 @@ DrawPanelBox:
         push    ax
         push    word [bp+8]
         call    FillRect
-        pop     bx
         pop     ax
         pop     bp
         ret     14
 
-; DrawTile16(x, y, tile_ptr) - fast clipped opaque 16x16 blitter
+; Name    : DrawTile16
+; Purpose : Fast clipped opaque 16x16 tile blitter into frame buffer.
+; Inputs  : Stack [bp+8]=x, [bp+6]=y, [bp+4]=tile_ptr
+; Outputs : Frame buffer
+; Changes : None
 DrawTile16:
         push    bp
         mov     bp,sp
@@ -960,31 +1298,30 @@ DrawTile16:
         push    di
         push    es
 
-        mov     ax,[bp+8]               ; x
-        mov     bx,[bp+6]               ; y
+        mov     ax,[bp+8]
+        mov     bx,[bp+6]
         cmp     ax,SCREEN_W
-        jl      .x_not_right
+        jl      .x_ok1
         jmp     near .done
-.x_not_right:
+.x_ok1:
         cmp     ax,-TILE_SIZE
-        jg      .x_not_left
+        jg      .x_ok2
         jmp     near .done
-.x_not_left:
+.x_ok2:
         cmp     bx,SCREEN_H
-        jl      .y_not_bot
+        jl      .y_ok1
         jmp     near .done
-.y_not_bot:
+.y_ok1:
         cmp     bx,-TILE_SIZE
-        jg      .y_not_top
+        jg      .y_ok2
         jmp     near .done
-.y_not_top:
-
-        mov     si,[bp+4]               ; tile_ptr
-        mov     cx,TILE_SIZE            ; draw_w
+.y_ok2:
+        mov     si,[bp+4]
+        mov     cx,TILE_SIZE
         test    ax,ax
         jns     .x_left_ok
-        add     cx,ax                   ; lose -x cols on left
-        sub     si,ax                   ; advance tile_ptr by -x
+        add     cx,ax
+        sub     si,ax
         xor     ax,ax
 .x_left_ok:
         mov     dx,ax
@@ -998,15 +1335,14 @@ DrawTile16:
         jg      .w_ok
         jmp     near .done
 .w_ok:
-
-        mov     dx,TILE_SIZE            ; draw_h
+        mov     dx,TILE_SIZE
         test    bx,bx
         jns     .y_top_ok
         add     dx,bx
         push    ax
         mov     ax,bx
         neg     ax
-        shl     ax,4                    ; skip_top * 16
+        shl     ax,4
         add     si,ax
         pop     ax
         xor     bx,bx
@@ -1024,18 +1360,16 @@ DrawTile16:
         jg      .h_ok
         jmp     near .done
 .h_ok:
-
         mov     di,bx
         shl     di,8
         shl     bx,6
         add     di,bx
-        add     di,ax                   ; DI = draw_y*320 + draw_x
+        add     di,ax
         mov     es,[fb_seg]
         mov     bx,TILE_SIZE
-        sub     bx,cx                   ; SI row stride = 16 - draw_w
+        sub     bx,cx
         mov     ax,SCREEN_W
-        sub     ax,cx                   ; DI row stride = 320 - draw_w
-
+        sub     ax,cx
 .row_loop:
         push    cx
         rep     movsb
@@ -1055,7 +1389,11 @@ DrawTile16:
         pop     bp
         ret     6
 
-; DrawSprite(x, y, address, flags) - transparent 0, optional mirror/tall/hide
+; Name    : DrawSprite
+; Purpose : Draw transparent 16x16 or 16x32 sprite with mirror/hide/clipping.
+; Inputs  : Stack [bp+10]=x, [bp+8]=y, [bp+6]=addr, [bp+4]=flags
+; Outputs : Frame buffer
+; Changes : None
 DrawSprite:
         push    bp
         mov     bp,sp
@@ -1141,48 +1479,48 @@ DrawSprite:
         ret     8
 
 ; ============================================================================
-;                       MOVING CLOUDS & BACKGROUND SCENERY
+;                       MOVING CLOUDS & SCENERY
 ; ============================================================================
-; DrawClouds: parallax clouds that scroll at camera_x/2 + slow wind drift
+
+; Name    : DrawClouds
+; Purpose : Draw repeating parallax clouds drifting gently across the sky.
+; Inputs  : camera_x, anim_global
+; Outputs : Frame buffer
+; Changes : None
 DrawClouds:
         push    ax
         push    bx
         push    cx
         push    dx
 
-        ; offset = ((camera_x >> 1) + (anim_global >> 1)) & 511
         mov     ax,[camera_x]
         shr     ax,1
         mov     bx,[anim_global]
         shr     bx,1
         add     ax,bx
         and     ax,511
-        neg     ax                      ; AX = base_x in [-511..0]
+        neg     ax
 
-        mov     cx,2                    ; draw two 512px bands to cover 320px
+        mov     cx,2
 .band_loop:
-        ; Cloud 1: 48x16 at (base + 24, 28)
         mov     dx,ax
         add     dx,24
         push    dx
         push    word 28
         call    DrawBigCloud
 
-        ; Cloud 2: 32x16 at (base + 168, 46)
         mov     dx,ax
         add     dx,168
         push    dx
         push    word 46
         call    DrawSmallCloud
 
-        ; Cloud 3: 48x16 at (base + 296, 32)
         mov     dx,ax
         add     dx,296
         push    dx
         push    word 32
         call    DrawBigCloud
 
-        ; Cloud 4: 32x16 at (base + 424, 52)
         mov     dx,ax
         add     dx,424
         push    dx
@@ -1198,7 +1536,12 @@ DrawClouds:
         pop     ax
         ret
 
-DrawBigCloud:                           ; (x, y) on stack (48x16)
+; Name    : DrawBigCloud
+; Purpose : Draw 48x16 cloud composed of three 16x16 sprites.
+; Inputs  : Stack [bp+6]=x, [bp+4]=y
+; Outputs : Frame buffer
+; Changes : None
+DrawBigCloud:
         push    bp
         mov     bp,sp
         push    ax
@@ -1229,7 +1572,12 @@ DrawBigCloud:                           ; (x, y) on stack (48x16)
         pop     bp
         ret     4
 
-DrawSmallCloud:                         ; (x, y) on stack (32x16)
+; Name    : DrawSmallCloud
+; Purpose : Draw 32x16 cloud composed of two 16x16 sprites.
+; Inputs  : Stack [bp+6]=x, [bp+4]=y
+; Outputs : Frame buffer
+; Changes : None
+DrawSmallCloud:
         push    bp
         mov     bp,sp
         push    ax
@@ -1254,61 +1602,55 @@ DrawSmallCloud:                         ; (x, y) on stack (32x16)
         pop     bp
         ret     4
 
-; DrawScenery: world-anchored green rolling hills & bushes (skips pits!)
+; Name    : DrawScenery
+; Purpose : Draw repeating background green hills and bushes on solid ground.
+; Inputs  : camera_x
+; Outputs : Frame buffer
+; Changes : None
 DrawScenery:
         push    ax
-        push    bx
         push    cx
         push    dx
-
         mov     ax,[camera_x]
-        and     ax,0FE00h               ; align down to 512px chunk
+        and     ax,0FE00h
         mov     cx,2
 .chunk_loop:
-        ; Large Hill at chunk + 16 (width 80)
         mov     dx,ax
         add     dx,16
         push    dx
         call    DrawHillWorld
-
-        ; Bush at chunk + 144 (width 48)
         mov     dx,ax
         add     dx,144
         push    dx
         call    DrawBushWorld
-
-        ; Small Hill at chunk + 272 (width 80)
         mov     dx,ax
         add     dx,272
         push    dx
         call    DrawHillWorld
-
-        ; Bush at chunk + 400 (width 48)
         mov     dx,ax
         add     dx,400
         push    dx
         call    DrawBushWorld
-
         add     ax,512
         loop    .chunk_loop
-
         pop     dx
         pop     cx
-        pop     bx
         pop     ax
         ret
 
-; GroundRangeSolid(AX = world_x, CX = width_px) -> CF = 1 if all cols solid
+; Name    : GroundRangeSolid
+; Purpose : Check whether all ground columns under [AX .. AX+CX-1] are solid.
+; Inputs  : AX = world_x, CX = width_px
+; Outputs : CF = 1 if solid, 0 if pit/out-of-bounds
+; Changes : Flags
 GroundRangeSolid:
         push    ax
         push    bx
-        push    cx
-        push    dx
         mov     bx,ax
-        shr     bx,4                    ; start col
+        shr     bx,4
         add     ax,cx
         dec     ax
-        shr     ax,4                    ; end col
+        shr     ax,4
         cmp     ax,LEVEL_COLS
         jae     .not_solid
 .chk:
@@ -1322,23 +1664,24 @@ GroundRangeSolid:
 .not_solid:
         clc
 .out:
-        pop     dx
-        pop     cx
         pop     bx
         pop     ax
         ret
 
-; DrawHillWorld(world_x) - green Mario hill sitting at GROUND_TOP (80x36)
+; Name    : DrawHillWorld
+; Purpose : Draw 80x35 green hill at world_x if ground beneath is solid.
+; Inputs  : Stack [bp+4]=world_x
+; Outputs : Frame buffer
+; Changes : None
 DrawHillWorld:
         push    bp
         mov     bp,sp
         push    ax
         push    bx
         push    cx
-
-        mov     ax,[bp+4]               ; world_x
+        mov     ax,[bp+4]
         mov     bx,ax
-        sub     bx,[camera_x]           ; screen_x
+        sub     bx,[camera_x]
         cmp     bx,-80
         jg      .x_ok1
         jmp     near .skip
@@ -1352,8 +1695,6 @@ DrawHillWorld:
         jc      .solid_ok
         jmp     near .skip
 .solid_ok:
-
-        ; Stepped arch layers with dark outline & bright rim
         push    bx
         push    word GROUND_TOP-12
         push    word 80
@@ -1368,7 +1709,6 @@ DrawHillWorld:
         push    word 11
         push    word C_DGREEN
         call    FillRect
-
         mov     ax,bx
         add     ax,10
         push    ax
@@ -1385,7 +1725,6 @@ DrawHillWorld:
         push    word 12
         push    word C_GRASS
         call    FillRect
-
         mov     ax,bx
         add     ax,22
         push    ax
@@ -1402,7 +1741,6 @@ DrawHillWorld:
         push    word 10
         push    word C_GRASS
         call    FillRect
-
         mov     ax,bx
         add     ax,30
         push    ax
@@ -1419,8 +1757,6 @@ DrawHillWorld:
         push    word 6
         push    word C_LGREEN
         call    FillRect
-
-        ; Characteristic dark spots on the hill
         mov     ax,bx
         add     ax,28
         push    ax
@@ -1437,14 +1773,6 @@ DrawHillWorld:
         push    word 6
         push    word C_HILL_DOT
         call    FillRect
-        mov     ax,bx
-        add     ax,18
-        push    ax
-        push    word GROUND_TOP-10
-        push    word 4
-        push    word 5
-        push    word C_HILL_DOT
-        call    FillRect
 .skip:
         pop     cx
         pop     bx
@@ -1452,14 +1780,17 @@ DrawHillWorld:
         pop     bp
         ret     2
 
-; DrawBushWorld(world_x) - fluffy 48x16 green bush on GROUND_TOP
+; Name    : DrawBushWorld
+; Purpose : Draw 48x16 green bush at world_x if ground beneath is solid.
+; Inputs  : Stack [bp+4]=world_x
+; Outputs : Frame buffer
+; Changes : None
 DrawBushWorld:
         push    bp
         mov     bp,sp
         push    ax
         push    bx
         push    cx
-
         mov     ax,[bp+4]
         mov     bx,ax
         sub     bx,[camera_x]
@@ -1470,7 +1801,6 @@ DrawBushWorld:
         mov     cx,48
         call    GroundRangeSolid
         jnc     .skip
-
         push    bx
         push    word GROUND_TOP-16
         push    word spr_bush_l
@@ -1496,8 +1826,14 @@ DrawBushWorld:
         ret     2
 
 ; ============================================================================
-;                       PLAYER MOVEMENT & PHYSICS
+;                       PLAYER MOVEMENT, PHYSICS & CAMERA
 ; ============================================================================
+
+; Name    : PlayerReset
+; Purpose : Place Mario at start position as Small Mario with camera at 0.
+; Inputs  : None
+; Outputs : Hero position, velocity, form, hp, camera_x
+; Changes : None
 PlayerReset:
         mov     word [x_int],START_X
         mov     byte [x_frac],0
@@ -1515,9 +1851,13 @@ PlayerReset:
         mov     byte [anim_counter],0
         mov     byte [run_frame],0
         mov     word [camera_x],0
-        mov     byte [pending_death],0
         ret
 
+; Name    : PlayerHurt
+; Purpose : Handle enemy contact: shrink Super->Small with 2s blink, or die.
+; Inputs  : invuln_timer, form
+; Outputs : form, hp, invuln_timer, or calls PlayerDie(0)
+; Changes : None
 PlayerHurt:
         cmp     byte [invuln_timer],0
         jne     .done
@@ -1532,32 +1872,75 @@ PlayerHurt:
         pop     si
         ret
 .dead:
+        push    word 0                  ; 0 = non-pit death (do upward hop)
         call    PlayerDie
 .done:
         ret
 
+; Name    : PlayerDie
+; Purpose : Enter DYING state, freeze world/music, play game-over jingle.
+; Inputs  : Stack [bp+4] = is_pit (1=pit skip hop, 0=enemy/time do hop)
+; Outputs : game_state=STATE_DYING, death_timer, vel_y, vel_x
+; Changes : None
 PlayerDie:
-        mov     byte [pending_death],1
-        ret
+        push    bp
+        mov     bp,sp
+        push    ax
+        push    si
+        cmp     byte [game_state],STATE_PLAYING
+        jne     .done
+        mov     byte [music_enabled],0
+        call    StopSpeaker
+        mov     si,sfx_gameover
+        call    PlaySfx
+        mov     word [vel_x],0
+        mov     word [vel_y],0
+        mov     byte [on_ground],0
+        mov     byte [death_timer],45   ; ~1.5 s
+        mov     byte [game_state],STATE_DYING
+        cmp     word [bp+4],0
+        jne     .done
+        mov     word [vel_y],DEATH_HOP_SPEED
+.done:
+        pop     si
+        pop     ax
+        pop     bp
+        ret     2
 
+; Name    : RespawnLevel
+; Purpose : Reset map items, bricks, enemies, clock, and Mario; keep score/coins.
+; Inputs  : None
+; Outputs : Resets level state for next life
+; Changes : None
 RespawnLevel:
         call    PlayerReset
         call    EnemyInit
         call    QuestionBlockInit
+        call    BrickInit
+        call    WorldCoinInit
         mov     word [time_left],START_TIME
         mov     byte [time_tick],0
-        mov     byte [level_complete],0
         ret
 
+; Name    : RestartGame
+; Purpose : Start brand new game (3 lives, score 0, coins 0, full level reset).
+; Inputs  : None
+; Outputs : All game variables initialized
+; Changes : None
 RestartGame:
         mov     byte [lives],START_LIVES
         mov     word [coin_count],0
-        mov     byte [coin_life_acc],0
-        mov     word [score_value],0
-        call    WorldCoinInit
+        mov     word [score_lo],0
+        mov     word [score_hi],0
+        mov     byte [paused],0
         call    RespawnLevel
         ret
 
+; Name    : PlayerApplyGravity
+; Purpose : Add GRAVITY to vel_y and clamp to MAX_FALL_SPEED.
+; Inputs  : vel_y
+; Outputs : vel_y
+; Changes : None
 PlayerApplyGravity:
         add     word [vel_y],GRAVITY
         cmp     word [vel_y],MAX_FALL_SPEED
@@ -1566,6 +1949,11 @@ PlayerApplyGravity:
 .done:
         ret
 
+; Name    : PlayerHandleInput
+; Purpose : Convert key_state into walk/run/brake/friction and variable jump.
+; Inputs  : key_state, last_dir, on_ground
+; Outputs : vel_x, vel_y, facing, on_ground
+; Changes : None
 PlayerHandleInput:
         push    ax
         push    dx
@@ -1575,7 +1963,6 @@ PlayerHandleInput:
         je      .limit_chosen
         mov     dx,MAX_RUN_SPEED
 .limit_chosen:
-
         mov     al,[key_state+SC_LEFT]
         mov     ah,[key_state+SC_RIGHT]
         cmp     al,ah
@@ -1606,7 +1993,6 @@ PlayerHandleInput:
 .friction:
         call    ApplyFriction
 .horizontal_done:
-
         push    word SC_SPACE
         push    word jump_latch
         call    KeyPressedOnce
@@ -1635,6 +2021,11 @@ PlayerHandleInput:
         pop     ax
         ret
 
+; Name    : AccelerateAxis
+; Purpose : Accelerate or brake signed speed AX toward positive limit DX.
+; Inputs  : AX = signed speed along pressed direction, DX = limit
+; Outputs : AX = updated speed
+; Changes : AX
 AccelerateAxis:
         test    ax,ax
         jns     .not_against
@@ -1657,6 +2048,11 @@ AccelerateAxis:
 .done:
         ret
 
+; Name    : ApplyFriction
+; Purpose : Slide horizontal velocity vel_x toward 0 by FRICTION.
+; Inputs  : vel_x
+; Outputs : vel_x
+; Changes : None
 ApplyFriction:
         push    ax
         mov     ax,[vel_x]
@@ -1677,6 +2073,11 @@ ApplyFriction:
         pop     ax
         ret
 
+; Name    : PlayerMoveX
+; Purpose : Apply 8.8 vel_x to x_int/x_frac and clamp against camera left & level right.
+; Inputs  : vel_x, camera_x
+; Outputs : x_int, x_frac, vel_x
+; Changes : None
 PlayerMoveX:
         push    ax
         mov     ax,[vel_x]
@@ -1691,17 +2092,22 @@ PlayerMoveX:
         mov     byte [x_frac],0
         mov     word [vel_x],0
         jmp     .done
-
 .check_left:
-        cmp     word [x_int],0
+        mov     ax,[camera_x]
+        cmp     [x_int],ax
         jge     .done
-        mov     word [x_int],0
+        mov     [x_int],ax
         mov     byte [x_frac],0
         mov     word [vel_x],0
 .done:
         pop     ax
         ret
 
+; Name    : PlayerMoveY
+; Purpose : Apply 8.8 vel_y to y_int/y_frac, check ground landing & pit death.
+; Inputs  : vel_y, y_int, form
+; Outputs : player_prev_y, player_prev_vy, y_int, y_frac, on_ground, stomp_chain
+; Changes : None
 PlayerMoveY:
         push    ax
         push    bx
@@ -1730,6 +2136,7 @@ PlayerMoveY:
         mov     byte [y_frac],0
         mov     word [vel_y],0
         mov     byte [on_ground],1
+        mov     byte [stomp_chain],0
 
 .check_pit:
         mov     ax,[y_int]
@@ -1740,6 +2147,7 @@ PlayerMoveY:
 .have_top:
         cmp     ax,PIT_Y
         jl      .done
+        push    word 1                  ; 1 = pit death (no upward hop)
         call    PlayerDie
 .done:
         pop     cx
@@ -1747,6 +2155,11 @@ PlayerMoveY:
         pop     ax
         ret
 
+; Name    : FeetOnGround
+; Purpose : Check whether ground tile under left or right foot probe is solid.
+; Inputs  : x_int
+; Outputs : CF = 1 if solid ground below, 0 if pit
+; Changes : Flags
 FeetOnGround:
         push    ax
         push    bx
@@ -1776,6 +2189,11 @@ FeetOnGround:
         pop     ax
         ret
 
+; Name    : UpdateLevelTime
+; Purpose : Count down time_left once per second (30 ticks); kill Mario at 0.
+; Inputs  : time_tick, time_left
+; Outputs : time_tick, time_left
+; Changes : None
 UpdateLevelTime:
         inc     byte [time_tick]
         cmp     byte [time_tick],30
@@ -1783,25 +2201,47 @@ UpdateLevelTime:
         mov     byte [time_tick],0
         dec     word [time_left]
         jnz     .done
+        push    word 0
         call    PlayerDie
 .done:
         ret
 
+; Name    : CameraUpdate
+; Purpose : One-way forward camera rule (§5.3) + left screen wall enforcement.
+; Inputs  : x_int, camera_x
+; Outputs : camera_x, x_int, vel_x
+; Changes : None
 CameraUpdate:
         push    ax
         mov     ax,[x_int]
-        sub     ax,CAMERA_FOLLOW_X
-        jns     .not_negative
-        xor     ax,ax
-.not_negative:
+        sub     ax,[camera_x]           ; screen_x = world_x - camera_x
+        cmp     ax,CAMERA_FOLLOW_X
+        jle     .check_left_wall
+        mov     ax,[x_int]
+        sub     ax,CAMERA_FOLLOW_X      ; new_camera = world_x - 160
         cmp     ax,CAMERA_MAX
-        jle     .store
+        jle     .cmp_max
         mov     ax,CAMERA_MAX
-.store:
+.cmp_max:
+        cmp     ax,[camera_x]
+        jle     .check_left_wall        ; never decrease camera_x
         mov     [camera_x],ax
+.check_left_wall:
+        mov     ax,[camera_x]
+        cmp     [x_int],ax
+        jge     .done
+        mov     [x_int],ax
+        mov     byte [x_frac],0
+        mov     word [vel_x],0
+.done:
         pop     ax
         ret
 
+; Name    : PlayerUpdateTimers
+; Purpose : Decrement invulnerability blink timer and toggle walk animation frame.
+; Inputs  : invuln_timer, on_ground, vel_x
+; Outputs : invuln_timer, anim_counter, run_frame
+; Changes : None
 PlayerUpdateTimers:
         push    ax
         cmp     byte [invuln_timer],0
@@ -1825,6 +2265,11 @@ PlayerUpdateTimers:
         pop     ax
         ret
 
+; Name    : DrawPlayer
+; Purpose : Select Mario sprite (form, pose, facing, blink) and draw it.
+; Inputs  : form, on_ground, run_frame, facing, invuln_timer, x_int, y_int
+; Outputs : Frame buffer
+; Changes : None
 DrawPlayer:
         push    ax
         push    bx
@@ -1840,7 +2285,6 @@ DrawPlayer:
         je      .pose_chosen
         mov     bx,POSE_RUN
 .pose_chosen:
-
         xor     dx,dx
         mov     cx,TILE_SIZE
         mov     al,[form]
@@ -1887,7 +2331,12 @@ DrawPlayer:
 ; ============================================================================
 ;                       SHARED SOLID BOX COLLISION HELPERS
 ; ============================================================================
-; SolidBoxSideCheck(AX=box_x, BX=box_y, CX=box_w, DX=box_h)
+
+; Name    : SolidBoxSideCheck
+; Purpose : Push Mario horizontally out of solid rectangle (AX,BX,CX,DX).
+; Inputs  : AX=box_x, BX=box_y, CX=box_w, DX=box_h
+; Outputs : x_int, x_frac, vel_x
+; Changes : None
 SolidBoxSideCheck:
         push    ax
         push    bx
@@ -1897,20 +2346,19 @@ SolidBoxSideCheck:
         push    di
 
         mov     si,ax
-        add     si,cx                   ; SI = box_right
+        add     si,cx
         mov     di,[x_int]
-        add     di,14                   ; Mario right
+        add     di,14
         cmp     di,ax
         jg      .sx_1
         jmp     near .done
 .sx_1:
-        sub     di,12                   ; Mario left = x_int + 2
+        sub     di,12
         cmp     di,si
         jl      .sx_2
         jmp     near .done
 .sx_2:
-
-        mov     di,[y_int]              ; Mario bottom
+        mov     di,[y_int]
         cmp     di,bx
         jg      .sy_1
         jmp     near .done
@@ -1920,7 +2368,7 @@ SolidBoxSideCheck:
         je      .h_ok
         sub     di,TILE_SIZE
 .h_ok:
-        add     bx,dx                   ; BX = box_bottom
+        add     bx,dx
         cmp     di,bx
         jge     .done
 
@@ -1953,7 +2401,11 @@ SolidBoxSideCheck:
         pop     ax
         ret
 
-; SolidBoxVertCheck(AX=box_x, BX=box_y, CX=box_w, DX=box_h) -> AL = 0/1/2
+; Name    : SolidBoxVertCheck
+; Purpose : Resolve vertical landing on top or head-bump on bottom of box.
+; Inputs  : AX=box_x, BX=box_y, CX=box_w, DX=box_h
+; Outputs : AL = 0 (none), 1 (head-bumped bottom), 2 (landed on top)
+; Changes : AX
 SolidBoxVertCheck:
         push    bx
         push    cx
@@ -1974,8 +2426,6 @@ SolidBoxVertCheck:
         jl      .h_ok2
         jmp     near .no_hit
 .h_ok2:
-
-        ; 1) Landing on top
         cmp     word [player_prev_vy],0
         jl      .check_bottom
         cmp     [player_prev_y],bx
@@ -1986,11 +2436,11 @@ SolidBoxVertCheck:
         mov     byte [y_frac],0
         mov     word [vel_y],0
         mov     byte [on_ground],1
+        mov     byte [stomp_chain],0
         mov     al,2
         jmp     .done
 
 .check_bottom:
-        ; 2) Bumping bottom
         cmp     word [player_prev_vy],0
         jge     .no_hit
         cmp     word [vel_y],0
@@ -2000,7 +2450,7 @@ SolidBoxVertCheck:
         je      .h_ok
         mov     cx,TILE_SIZE*2
 .h_ok:
-        add     bx,dx                   ; box_bottom
+        add     bx,dx
         mov     di,[player_prev_y]
         sub     di,cx
         cmp     di,bx
@@ -2030,6 +2480,12 @@ SolidBoxVertCheck:
 ; ============================================================================
 ;                       WORLD OBSTACLES & RENDERING
 ; ============================================================================
+
+; Name    : DrawGround
+; Purpose : Draw visible ground columns using pixel scroll offset (camera_x mod 16).
+; Inputs  : camera_x, demo_ground_row
+; Outputs : Frame buffer
+; Changes : None
 DrawGround:
         push    ax
         push    bx
@@ -2073,7 +2529,11 @@ DrawGround:
         pop     ax
         ret
 
-; ---- Pipes -----------------------------------------------------------------
+; Name    : PipeCollisionSide
+; Purpose : Run side collision against all green pipes.
+; Inputs  : pipe_x, pipe_y, pipe_height
+; Outputs : Updates x_int/vel_x on collision
+; Changes : None
 PipeCollisionSide:
         push    ax
         push    bx
@@ -2100,6 +2560,11 @@ PipeCollisionSide:
         pop     ax
         ret
 
+; Name    : PipeCollisionVert
+; Purpose : Run vertical landing/head collision against all green pipes.
+; Inputs  : pipe_x, pipe_y, pipe_height
+; Outputs : Updates y_int/vel_y/on_ground
+; Changes : None
 PipeCollisionVert:
         push    ax
         push    bx
@@ -2126,6 +2591,11 @@ PipeCollisionVert:
         pop     ax
         ret
 
+; Name    : PipeDraw
+; Purpose : Draw visible green pipes with outline, rim, shine, and shadow.
+; Inputs  : pipe_*, camera_x
+; Outputs : Frame buffer
+; Changes : None
 PipeDraw:
         push    ax
         push    bx
@@ -2146,8 +2616,6 @@ PipeDraw:
         jmp     near .next
 .px_ok2:
         mov     dx,ax
-
-        ; Outer dark outline around pipe shaft
         push    dx
         mov     ax,[pipe_y+si]
         add     ax,PIPE_TOP_HEIGHT
@@ -2159,7 +2627,6 @@ PipeDraw:
         push    word C_OUTLINE
         call    FillRect
 
-        ; Green body inside outline
         mov     ax,dx
         inc     ax
         push    ax
@@ -2173,7 +2640,6 @@ PipeDraw:
         push    word C_GRASS
         call    FillRect
 
-        ; Bright lime specular highlight
         mov     ax,dx
         add     ax,4
         push    ax
@@ -2187,7 +2653,6 @@ PipeDraw:
         push    word C_LGREEN
         call    FillRect
 
-        ; Deep shadow stripe on right side
         mov     ax,dx
         add     ax,PIPE_WIDTH-5
         push    ax
@@ -2201,7 +2666,6 @@ PipeDraw:
         push    word C_DGREEN
         call    FillRect
 
-        ; Rim outline
         mov     ax,dx
         sub     ax,4
         push    ax
@@ -2211,7 +2675,6 @@ PipeDraw:
         push    word C_OUTLINE
         call    FillRect
 
-        ; Rim vibrant fill
         mov     ax,dx
         sub     ax,3
         push    ax
@@ -2223,7 +2686,6 @@ PipeDraw:
         push    word C_GRASS
         call    FillRect
 
-        ; Rim bright shine
         mov     ax,dx
         inc     ax
         push    ax
@@ -2247,7 +2709,11 @@ PipeDraw:
         pop     ax
         ret
 
-; ---- Brick Walls & Floating Bridges ----------------------------------------
+; Name    : WallCollisionSide
+; Purpose : Run side collision against indestructible stair/hard walls.
+; Inputs  : wall_*
+; Outputs : Updates x_int/vel_x
+; Changes : None
 WallCollisionSide:
         push    ax
         push    bx
@@ -2284,6 +2750,11 @@ WallCollisionSide:
         pop     ax
         ret
 
+; Name    : WallCollisionVert
+; Purpose : Run vertical collision against indestructible stair/hard walls.
+; Inputs  : wall_*
+; Outputs : Updates y_int/vel_y/on_ground
+; Changes : None
 WallCollisionVert:
         push    ax
         push    bx
@@ -2320,6 +2791,11 @@ WallCollisionVert:
         pop     ax
         ret
 
+; Name    : WallDraw
+; Purpose : Draw visible hard/stair brick walls and floating stone bridges.
+; Inputs  : wall_*, camera_x
+; Outputs : Frame buffer
+; Changes : None
 WallDraw:
         push    ax
         push    bx
@@ -2345,11 +2821,11 @@ WallDraw:
         jge     .next_wall
 
         mov     dl,[wall_h_tiles+bx]
-        xor     dh,dh                   ; DH = row counter, DL = total rows
-        mov     di,[wall_y+si]          ; DI = current Y
+        xor     dh,dh
+        mov     di,[wall_y+si]
 .row_loop:
-        push    ax                      ; save base screen X
-        push    cx                      ; save col count
+        push    ax
+        push    cx
 .col_loop:
         push    ax
         push    di
@@ -2362,7 +2838,6 @@ WallDraw:
         add     di,TILE_SIZE
         dec     dl
         jnz     .row_loop
-
 .next_wall:
         inc     bx
         cmp     bx,WALL_COUNT
@@ -2377,7 +2852,11 @@ WallDraw:
         pop     ax
         ret
 
-; ---- Brick-Structured Ramps / Staircases -----------------------------------
+; Name    : RampCollisionSide
+; Purpose : Run side collision against each column of stepped brick ramps.
+; Inputs  : ramp_*
+; Outputs : Updates x_int/vel_x
+; Changes : None
 RampCollisionSide:
         push    ax
         push    bx
@@ -2385,16 +2864,15 @@ RampCollisionSide:
         push    dx
         push    si
         push    di
-        xor     si,si                   ; SI = ramp index
+        xor     si,si
 .ramp_loop:
         mov     di,si
         shl     di,1
         mov     cl,[ramp_steps+si]
-        xor     ch,ch                   ; total steps
-        mov     ax,[ramp_x+di]          ; start X of ramp
-        xor     bx,bx                   ; step col c = 0..steps-1
+        xor     ch,ch
+        mov     ax,[ramp_x+di]
+        xor     bx,bx
 .step_loop:
-        ; compute step height in tiles: (dir==1) ? (c+1) : (steps-c)
         cmp     byte [ramp_dir+si],1
         je      .asc
         mov     dl,cl
@@ -2405,12 +2883,12 @@ RampCollisionSide:
         inc     dl
 .got_h:
         xor     dh,dh
-        shl     dx,4                    ; DX = box_h = h_tiles * 16
+        shl     dx,4
         push    bx
         mov     bx,[ramp_y+di]
-        sub     bx,dx                   ; BX = box_y = ramp_y - box_h
+        sub     bx,dx
         push    cx
-        mov     cx,TILE_SIZE            ; box_w = 16
+        mov     cx,TILE_SIZE
         call    SolidBoxSideCheck
         pop     cx
         pop     bx
@@ -2418,7 +2896,6 @@ RampCollisionSide:
         inc     bx
         cmp     bx,cx
         jb      .step_loop
-
         inc     si
         cmp     si,RAMP_COUNT
         jae     .rc_s_done
@@ -2432,6 +2909,11 @@ RampCollisionSide:
         pop     ax
         ret
 
+; Name    : RampCollisionVert
+; Purpose : Run vertical collision against each column of stepped brick ramps.
+; Inputs  : ramp_*
+; Outputs : Updates y_int/vel_y/on_ground
+; Changes : None
 RampCollisionVert:
         push    ax
         push    bx
@@ -2473,7 +2955,6 @@ RampCollisionVert:
         inc     bx
         cmp     bx,cx
         jb      .step_loop
-
         inc     si
         cmp     si,RAMP_COUNT
         jae     .rc_v_done
@@ -2487,6 +2968,11 @@ RampCollisionVert:
         pop     ax
         ret
 
+; Name    : RampDraw
+; Purpose : Draw visible stepped brick-structured staircase ramps.
+; Inputs  : ramp_*, camera_x
+; Outputs : Frame buffer
+; Changes : None
 RampDraw:
         push    ax
         push    bx
@@ -2510,7 +2996,7 @@ RampDraw:
         cmp     ax,SCREEN_W
         jge     .next_ramp
 
-        xor     bx,bx                   ; step col c
+        xor     bx,bx
 .step_loop:
         cmp     byte [ramp_dir+si],1
         je      .asc
@@ -2521,10 +3007,10 @@ RampDraw:
         mov     dl,bl
         inc     dl
 .got_h:
-        xor     dh,dh                   ; DL = number of vertical blocks
+        xor     dh,dh
         push    bx
         mov     bx,[ramp_y+di]
-        sub     bx,TILE_SIZE            ; start at bottom block Y
+        sub     bx,TILE_SIZE
 .v_loop:
         push    ax
         push    bx
@@ -2534,12 +3020,10 @@ RampDraw:
         dec     dl
         jnz     .v_loop
         pop     bx
-
         add     ax,TILE_SIZE
         inc     bx
         cmp     bx,cx
         jb      .step_loop
-
 .next_ramp:
         inc     si
         cmp     si,RAMP_COUNT
@@ -2554,14 +3038,160 @@ RampDraw:
         pop     ax
         ret
 
-; ---- Flagpole & Grand Finale Castle (Page 32) ------------------------------
+; ---- Breakable Bricks (Super Mario breaks from below for +50) ------------
+
+; Name    : BrickInit
+; Purpose : Restore all breakable bricks to alive=1 on level reset.
+; Inputs  : None
+; Outputs : brick_alive
+; Changes : None
+BrickInit:
+        push    ax
+        push    cx
+        push    di
+        push    es
+        push    cs
+        pop     es
+        mov     di,brick_alive
+        mov     cx,BRICK_COUNT
+        mov     al,1
+        rep     stosb
+        pop     es
+        pop     di
+        pop     cx
+        pop     ax
+        ret
+
+; Name    : BrickCollisionSide
+; Purpose : Side collision against alive breakable bricks.
+; Inputs  : brick_x, brick_y, brick_alive
+; Outputs : Updates x_int/vel_x
+; Changes : None
+BrickCollisionSide:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        xor     si,si
+        xor     di,di
+.loop:
+        cmp     byte [brick_alive+di],0
+        je      .next
+        mov     ax,[brick_x+si]
+        mov     bx,[brick_y+si]
+        mov     cx,TILE_SIZE
+        mov     dx,TILE_SIZE
+        call    SolidBoxSideCheck
+.next:
+        add     si,2
+        inc     di
+        cmp     di,BRICK_COUNT
+        jb      .loop
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
+
+; Name    : BrickCollisionVert
+; Purpose : Vertical collision against alive bricks; Super Mario breaks from below.
+; Inputs  : brick_x, brick_y, brick_alive, form
+; Outputs : Updates brick_alive, score (+50), plays SFX
+; Changes : None
+BrickCollisionVert:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        xor     si,si
+        xor     di,di
+.loop:
+        cmp     byte [brick_alive+di],0
+        je      .next
+        mov     ax,[brick_x+si]
+        mov     bx,[brick_y+si]
+        mov     cx,TILE_SIZE
+        mov     dx,TILE_SIZE
+        call    SolidBoxVertCheck
+        cmp     al,1                    ; head-bumped from underneath?
+        jne     .next
+        cmp     byte [form],0
+        je      .next                   ; Small Mario: brick stays, 0 points
+        mov     byte [brick_alive+di],0
+        push    word BRICK_SCORE
+        call    AddScore
+        push    si
+        mov     si,sfx_stomp
+        call    PlaySfx
+        pop     si
+.next:
+        add     si,2
+        inc     di
+        cmp     di,BRICK_COUNT
+        jae     .done
+        jmp     near .loop
+.done:
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
+
+; Name    : BrickDraw
+; Purpose : Draw visible alive breakable bricks with distinct tile_breakable_brick.
+; Inputs  : brick_*, camera_x
+; Outputs : Frame buffer
+; Changes : None
+BrickDraw:
+        push    ax
+        push    bx
+        push    si
+        xor     si,si
+        xor     bx,bx
+.loop:
+        cmp     byte [brick_alive+bx],0
+        je      .next
+        mov     ax,[brick_x+si]
+        sub     ax,[camera_x]
+        cmp     ax,-TILE_SIZE
+        jle     .next
+        cmp     ax,SCREEN_W
+        jge     .next
+        push    ax
+        push    word [brick_y+si]
+        push    word tile_breakable_brick
+        call    DrawTile16
+.next:
+        add     si,2
+        inc     bx
+        cmp     bx,BRICK_COUNT
+        jb      .loop
+        pop     si
+        pop     bx
+        pop     ax
+        ret
+
+; ---- Flag Pole (rows 2..8 + base block at row 9) & Castle ------------------
+
+; Name    : DrawGoalCastle
+; Purpose : Draw 7-tile flag pole with base block and Page 32 stone castle.
+; Inputs  : camera_x
+; Outputs : Frame buffer
+; Changes : None
 DrawGoalCastle:
         push    ax
         push    bx
         push    cx
         push    dx
 
-        ; Flagpole
         mov     bx,FLAG_X
         sub     bx,[camera_x]
         cmp     bx,-32
@@ -2572,11 +3202,19 @@ DrawGoalCastle:
         jl      .f_ok2
         jmp     near .check_castle
 .f_ok2:
+        ; Base block at row 9 (y=144..159)
+        mov     ax,bx
+        sub     ax,6
+        push    ax
+        push    word FLAG_BASE_Y
+        push    word tile_ramp_brick
+        call    DrawTile16
 
+        ; Pole rows 2..8 (y=32..143)
         push    bx
         push    word FLAG_Y
         push    word 4
-        push    word GROUND_TOP-FLAG_Y
+        push    word FLAG_BASE_Y-FLAG_Y
         push    word C_OUTLINE
         call    FillRect
         mov     ax,bx
@@ -2584,15 +3222,15 @@ DrawGoalCastle:
         push    ax
         push    word FLAG_Y+1
         push    word 2
-        push    word GROUND_TOP-FLAG_Y-1
+        push    word FLAG_BASE_Y-FLAG_Y-1
         push    word C_WHITE
         call    FillRect
 
-        ; Golden ball finial at top of pole
+        ; Finial ball
         mov     ax,bx
         sub     ax,2
         push    ax
-        push    word FLAG_Y-6
+        push    word FLAG_Y-4
         push    word 8
         push    word 8
         push    word C_OUTLINE
@@ -2600,13 +3238,13 @@ DrawGoalCastle:
         mov     ax,bx
         dec     ax
         push    ax
-        push    word FLAG_Y-5
+        push    word FLAG_Y-3
         push    word 6
         push    word 6
         push    word C_YELLOW
         call    FillRect
 
-        ; Vibrant waving flag
+        ; Flag
         mov     ax,bx
         add     ax,4
         push    ax
@@ -2643,8 +3281,6 @@ DrawGoalCastle:
         jl      .c_ok2
         jmp     near .done
 .c_ok2:
-
-        ; 4x4 castle stone body
         mov     dx,4
         mov     cx,CASTLE_Y
 .c_row:
@@ -2665,7 +3301,6 @@ DrawGoalCastle:
         dec     dx
         jnz     .c_row
 
-        ; Battlements across top (3 crenellations)
         mov     ax,bx
         push    ax
         push    word CASTLE_Y-12
@@ -2688,7 +3323,6 @@ DrawGoalCastle:
         push    word C_GRAY
         call    FillRect
 
-        ; Dark arched doorway at center bottom
         mov     ax,bx
         add     ax,22
         push    ax
@@ -2712,16 +3346,69 @@ DrawGoalCastle:
         pop     ax
         ret
 
+; Name    : CheckFlag
+; Purpose : Detect flag pole contact, award height-based score, enter WIN_SEQUENCE.
+; Inputs  : x_int, y_int
+; Outputs : Updates score, game_state, win_timer, x_int
+; Changes : None
 CheckFlag:
+        push    ax
+        push    si
         cmp     word [x_int],FLAG_X-14
-        jb      .done
-        mov     byte [level_complete],1
+        jae     .hit_pole
+        jmp     near .done
+.hit_pole:
+
+        ; Row of Mario's bottom edge: (y_int - 1) >> 4
+        mov     ax,[y_int]
+        dec     ax
+        shr     ax,4
+        cmp     ax,3
+        jbe     .pts_5000
+        cmp     ax,4
+        je      .pts_2000
+        cmp     ax,5
+        je      .pts_800
+        cmp     ax,7
+        jbe     .pts_400
+        push    word 100
+        jmp     .award
+.pts_5000:
+        push    word 5000
+        jmp     .award
+.pts_2000:
+        push    word 2000
+        jmp     .award
+.pts_800:
+        push    word 800
+        jmp     .award
+.pts_400:
+        push    word 400
+.award:
+        call    AddScore
+        mov     byte [music_enabled],0
+        call    StopSpeaker
+        mov     si,sfx_win
+        call    PlaySfx
+        mov     word [x_int],FLAG_X-8
+        mov     word [vel_x],0
+        mov     word [vel_y],0
+        mov     byte [win_timer],60
+        mov     byte [game_state],STATE_WIN_SEQUENCE
 .done:
+        pop     si
+        pop     ax
         ret
 
 ; ============================================================================
 ;                       QUESTION BLOCKS, COINS & MUSHROOMS
 ; ============================================================================
+
+; Name    : QuestionBlockInit
+; Purpose : Restore all question blocks and clear active coins/mushrooms.
+; Inputs  : question_start_*
+; Outputs : question_*, coin_active, mush_active
+; Changes : None
 QuestionBlockInit:
         push    ax
         push    bx
@@ -2740,7 +3427,6 @@ QuestionBlockInit:
         inc     bx
         cmp     bx,QUESTION_COUNT
         jb      .loop
-
         mov     byte [coin_active],0
         mov     byte [coin_timer],0
         xor     bx,bx
@@ -2749,12 +3435,16 @@ QuestionBlockInit:
         inc     bx
         cmp     bx,MUSHROOM_MAX
         jb      .m_clr
-
         pop     si
         pop     bx
         pop     ax
         ret
 
+; Name    : QuestionCollisionSide
+; Purpose : Side collision against question blocks.
+; Inputs  : question_x, question_y
+; Outputs : Updates x_int/vel_x
+; Changes : None
 QuestionCollisionSide:
         push    ax
         push    bx
@@ -2781,6 +3471,11 @@ QuestionCollisionSide:
         pop     ax
         ret
 
+; Name    : QuestionCollisionVert
+; Purpose : Vertical collision against question blocks; trigger coin or mushroom.
+; Inputs  : question_*
+; Outputs : Updates question_used, spawns coin/mushroom
+; Changes : None
 QuestionCollisionVert:
         push    ax
         push    bx
@@ -2796,12 +3491,11 @@ QuestionCollisionVert:
         mov     cx,TILE_SIZE
         mov     dx,TILE_SIZE
         call    SolidBoxVertCheck
-        cmp     al,1                    ; 1 = Mario bumped underside!
+        cmp     al,1
         jne     .next
         cmp     byte [question_used+di],0
         jne     .next
         mov     byte [question_used+di],1
-
         cmp     byte [question_content+di],CONTENT_COIN
         jne     .spawn_mushroom
 
@@ -2819,12 +3513,13 @@ QuestionCollisionVert:
         mov     ax,[question_x+si]
         mov     bx,[question_y+si]
         sub     bx,TILE_SIZE
+        push    ax
+        push    bx
         call    SpawnMushroom
         push    si
         mov     si,sfx_powerup
         call    PlaySfx
         pop     si
-
 .next:
         add     si,2
         inc     di
@@ -2840,6 +3535,11 @@ QuestionCollisionVert:
         pop     ax
         ret
 
+; Name    : QuestionBlockDraw
+; Purpose : Draw visible question blocks (active or used).
+; Inputs  : question_*, camera_x
+; Outputs : Frame buffer
+; Changes : None
 QuestionBlockDraw:
         push    ax
         push    bx
@@ -2873,12 +3573,17 @@ QuestionBlockDraw:
         pop     ax
         ret
 
-; SpawnMushroom(AX = world_x, BX = world_y)
+; Name    : SpawnMushroom
+; Purpose : Allocate a mushroom slot and place it at (world_x, world_y).
+; Inputs  : Stack [bp+6]=world_x, [bp+4]=world_y
+; Outputs : mush_active, mush_x, mush_y, mush_dir
+; Changes : None
 SpawnMushroom:
-        push    cx
+        push    bp
+        mov     bp,sp
+        push    ax
         push    di
         push    si
-        xor     cx,cx
         xor     di,di
 .find_slot:
         cmp     byte [mush_active+di],0
@@ -2886,27 +3591,34 @@ SpawnMushroom:
         inc     di
         cmp     di,MUSHROOM_MAX
         jb      .find_slot
-        xor     di,di                   ; reuse slot 0 if full
+        xor     di,di
 .found:
         mov     si,di
         shl     si,1
+        mov     ax,[bp+6]
         mov     [mush_x+si],ax
-        mov     [mush_y+si],bx
+        mov     ax,[bp+4]
+        mov     [mush_y+si],ax
         mov     byte [mush_dir+di],1
         mov     byte [mush_active+di],1
         pop     si
         pop     di
-        pop     cx
-        ret
+        pop     ax
+        pop     bp
+        ret     4
 
-; MushCheckSolidAt(AX = x, BX = y) -> AL = 1 if overlapping any pipe/wall/ramp
+; Name    : MushCheckSolidAt
+; Purpose : Return AL=1 if 16x16 box at (AX,BX) overlaps any solid tile/object.
+; Inputs  : AX = world_x, BX = world_y
+; Outputs : AL = 1 if blocked, 0 if clear
+; Changes : AX
 MushCheckSolidAt:
         push    bx
         push    cx
         push    dx
         push    si
         push    di
-        ; Check pipes
+
         xor     si,si
         mov     cx,PIPE_COUNT
 .p_loop:
@@ -2927,12 +3639,11 @@ MushCheckSolidAt:
         cmp     bx,dx
         jge     .p_next
         mov     al,1
-        jmp     .done
+        jmp     near .done
 .p_next:
         add     si,2
         loop    .p_loop
 
-        ; Check walls
         xor     di,di
 .w_loop:
         mov     si,di
@@ -2958,15 +3669,13 @@ MushCheckSolidAt:
         cmp     bx,dx
         jge     .w_next
         mov     al,1
-        jmp     .done
+        jmp     near .done
 .w_next:
         inc     di
         cmp     di,WALL_COUNT
         jae     .mw_done
         jmp     near .w_loop
 .mw_done:
-
-        ; Check ramps
         xor     di,di
 .r_loop:
         mov     si,di
@@ -2986,7 +3695,6 @@ MushCheckSolidAt:
         jg      .r_ok2
         jmp     near .r_next
 .r_ok2:
-        ; overlap X with ramp span; check step at center (ax + 8)
         mov     dx,ax
         add     dx,8
         sub     dx,[ramp_x+si]
@@ -3014,7 +3722,7 @@ MushCheckSolidAt:
         xor     ch,ch
         shl     cx,4
         mov     dx,[ramp_y+si]
-        sub     dx,cx                   ; step top
+        sub     dx,cx
         mov     cx,bx
         add     cx,TILE_SIZE
         cmp     cx,dx
@@ -3022,15 +3730,13 @@ MushCheckSolidAt:
         cmp     bx,[ramp_y+si]
         jge     .r_next
         mov     al,1
-        jmp     .done
+        jmp     near .done
 .r_next:
         inc     di
         cmp     di,RAMP_COUNT
         jae     .r_done
         jmp     near .r_loop
 .r_done:
-
-        ; Check question blocks
         xor     si,si
         mov     cx,QUESTION_COUNT
 .q_loop:
@@ -3051,10 +3757,42 @@ MushCheckSolidAt:
         cmp     bx,dx
         jge     .q_next
         mov     al,1
-        jmp     .done
+        jmp     near .done
 .q_next:
         add     si,2
         loop    .q_loop
+
+        ; Check alive breakable bricks
+        xor     di,di
+.b_loop:
+        cmp     byte [brick_alive+di],0
+        je      .b_next
+        mov     si,di
+        shl     si,1
+        mov     dx,[brick_x+si]
+        add     dx,TILE_SIZE
+        cmp     ax,dx
+        jge     .b_next
+        mov     dx,ax
+        add     dx,TILE_SIZE
+        cmp     dx,[brick_x+si]
+        jle     .b_next
+        mov     dx,bx
+        add     dx,TILE_SIZE
+        cmp     dx,[brick_y+si]
+        jle     .b_next
+        mov     dx,[brick_y+si]
+        add     dx,TILE_SIZE
+        cmp     bx,dx
+        jge     .b_next
+        mov     al,1
+        jmp     .done
+.b_next:
+        inc     di
+        cmp     di,BRICK_COUNT
+        jae     .b_done
+        jmp     near .b_loop
+.b_done:
 
         xor     al,al
 .done:
@@ -3065,6 +3803,11 @@ MushCheckSolidAt:
         pop     bx
         ret
 
+; Name    : MushroomUpdate
+; Purpose : Move mushrooms, bounce off walls, fall into pits, handle Mario pickup.
+; Inputs  : mush_*, x_int, y_int, form
+; Outputs : Updates mush_*, form, hp, score
+; Changes : None
 MushroomUpdate:
         push    ax
         push    bx
@@ -3072,8 +3815,7 @@ MushroomUpdate:
         push    dx
         push    si
         push    di
-
-        xor     di,di                   ; mushroom slot 0..3
+        xor     di,di
 .loop:
         cmp     byte [mush_active+di],0
         jne     .active
@@ -3081,9 +3823,7 @@ MushroomUpdate:
 .active:
         mov     si,di
         shl     si,1
-
-        ; 1) Horizontal step & wall/pipe bounce
-        mov     cx,[mush_x+si]          ; save old X
+        mov     cx,[mush_x+si]
         cmp     byte [mush_dir+di],1
         jne     .move_left
         inc     word [mush_x+si]
@@ -3107,10 +3847,8 @@ MushroomUpdate:
         jz      .move_y
         mov     [mush_x+si],cx
         xor     byte [mush_dir+di],1
-
-        ; 2) Vertical gravity & solid landing
 .move_y:
-        mov     cx,[mush_y+si]          ; old Y
+        mov     cx,[mush_y+si]
         add     word [mush_y+si],2
         mov     ax,[mush_x+si]
         mov     bx,[mush_y+si]
@@ -3136,14 +3874,19 @@ MushroomUpdate:
         cmp     byte [demo_ground_row+bx],0
         je      .chk_pit
         mov     word [mush_y+si],GROUND_TOP-TILE_SIZE
-
 .chk_pit:
         cmp     word [mush_y+si],PIT_Y
-        jl      .chk_mario
+        jl      .chk_left_cam
         mov     byte [mush_active+di],0
         jmp     near .next
-
-        ; 3) Mario collection check
+.chk_left_cam:
+        mov     ax,[camera_x]
+        sub     ax,32
+        jle     .chk_mario
+        cmp     [mush_x+si],ax
+        jge     .chk_mario
+        mov     byte [mush_active+di],0
+        jmp     near .next
 .chk_mario:
         mov     ax,[x_int]
         add     ax,14
@@ -3159,25 +3902,24 @@ MushroomUpdate:
         add     bx,14
         cmp     ax,bx
         jg      .next
-
         mov     dx,TILE_SIZE
         cmp     byte [form],0
         je      .h_ok
         mov     dx,TILE_SIZE*2
 .h_ok:
         mov     ax,[y_int]
-        sub     ax,dx                   ; Mario top
+        sub     ax,dx
         mov     bx,[mush_y+si]
-        add     bx,TILE_SIZE            ; Mushroom bottom
+        add     bx,TILE_SIZE
         cmp     ax,bx
         jge     .next
         mov     bx,[mush_y+si]
         cmp     [y_int],bx
         jle     .next
 
-        ; Collected!
         mov     byte [mush_active+di],0
-        add     word [score_value],MUSH_SCORE
+        push    word MUSH_SCORE
+        call    AddScore
         cmp     byte [form],0
         jne     .sfx_only
         mov     byte [form],1
@@ -3187,7 +3929,6 @@ MushroomUpdate:
         mov     si,sfx_powerup
         call    PlaySfx
         pop     si
-
 .next:
         inc     di
         cmp     di,MUSHROOM_MAX
@@ -3202,6 +3943,11 @@ MushroomUpdate:
         pop     ax
         ret
 
+; Name    : MushroomDraw
+; Purpose : Draw active mushrooms inside camera view.
+; Inputs  : mush_*, camera_x
+; Outputs : Frame buffer
+; Changes : None
 MushroomDraw:
         push    ax
         push    bx
@@ -3232,15 +3978,19 @@ MushroomDraw:
         pop     ax
         ret
 
-; AwardCoin: +1 coin, +200 score, 100 coins -> +1 UP, plays coin/1up beep!
+; Name    : AwardCoin
+; Purpose : Add 200 points, +1 coin (wrap at 100 -> +1 life, max 99), play beep.
+; Inputs  : coin_count, lives
+; Outputs : coin_count, lives, score_lo/hi
+; Changes : None
 AwardCoin:
         push    si
+        push    word COIN_SCORE
+        call    AddScore
         inc     word [coin_count]
-        add     word [score_value],COIN_SCORE
-        inc     byte [coin_life_acc]
-        cmp     byte [coin_life_acc],100
+        cmp     word [coin_count],100
         jb      .normal_coin
-        mov     byte [coin_life_acc],0
+        mov     word [coin_count],0
         cmp     byte [lives],MAX_LIVES
         jae     .play_1up
         inc     byte [lives]
@@ -3255,8 +4005,12 @@ AwardCoin:
         pop     si
         ret
 
+; Name    : CoinUpdate
+; Purpose : Animate question-block pop-up coin rising and disappearing.
+; Inputs  : coin_active, coin_timer
+; Outputs : coin_y, coin_timer, coin_active
+; Changes : None
 CoinUpdate:
-        push    ax
         cmp     byte [coin_active],0
         je      .done
         sub     word [coin_y],2
@@ -3264,9 +4018,13 @@ CoinUpdate:
         jnz     .done
         mov     byte [coin_active],0
 .done:
-        pop     ax
         ret
 
+; Name    : CoinDraw
+; Purpose : Draw active question-block pop-up coin.
+; Inputs  : coin_active, coin_x, coin_y, camera_x
+; Outputs : Frame buffer
+; Changes : None
 CoinDraw:
         push    ax
         cmp     byte [coin_active],0
@@ -3282,6 +4040,11 @@ CoinDraw:
         pop     ax
         ret
 
+; Name    : WorldCoinInit
+; Purpose : Reset all map coins so they reappear on a new life or new game.
+; Inputs  : None
+; Outputs : wcoin_taken
+; Changes : None
 WorldCoinInit:
         push    ax
         push    cx
@@ -3299,6 +4062,11 @@ WorldCoinInit:
         pop     ax
         ret
 
+; Name    : WorldCoinUpdate
+; Purpose : Collect track coins overlapping Mario's hitbox.
+; Inputs  : x_int, y_int, form, wcoin_*
+; Outputs : wcoin_taken, calls AwardCoin
+; Changes : None
 WorldCoinUpdate:
         push    ax
         push    bx
@@ -3338,7 +4106,6 @@ WorldCoinUpdate:
         add     cx,2
         cmp     dx,cx
         jl      .next
-
         mov     byte [wcoin_taken+bx],1
         call    AwardCoin
 .next:
@@ -3356,6 +4123,11 @@ WorldCoinUpdate:
         pop     ax
         ret
 
+; Name    : WorldCoinDraw
+; Purpose : Draw all uncollected map coins inside camera view.
+; Inputs  : wcoin_*, camera_x
+; Outputs : Frame buffer
+; Changes : None
 WorldCoinDraw:
         push    ax
         push    bx
@@ -3389,8 +4161,14 @@ WorldCoinDraw:
         ret
 
 ; ============================================================================
-;                       ENEMIES (GOOMBAS & DARK CREEPERS)
+;                       ENEMIES: GOOMBAS, CREEPERS, KOOPAS & SHELLS
 ; ============================================================================
+
+; Name    : EnemyInit
+; Purpose : Reset all enemies to starting positions, types, and dormant state.
+; Inputs  : enemy_start_*
+; Outputs : enemy_* arrays
+; Changes : None
 EnemyInit:
         push    ax
         push    bx
@@ -3409,8 +4187,10 @@ EnemyInit:
         mov     al,[enemy_start_type+bx]
         mov     [enemy_type+bx],al
         mov     byte [enemy_dir+bx],1
-        mov     byte [enemy_active+bx],1
+        mov     byte [enemy_state+bx],ESTATE_WALK
         mov     byte [enemy_anim+bx],0
+        mov     byte [enemy_timer+bx],0
+        mov     byte [enemy_awake+bx],0
         add     si,2
         inc     bx
         cmp     bx,ENEMY_COUNT
@@ -3420,42 +4200,230 @@ EnemyInit:
         pop     ax
         ret
 
+; Name    : AwardStompChain
+; Purpose : Award stomp chain points (100..8000, 11+ -> 1-UP) and increment chain.
+; Inputs  : stomp_chain, lives
+; Outputs : score_lo/hi, lives, stomp_chain
+; Changes : None
+AwardStompChain:
+        push    ax
+        push    bx
+        push    si
+        mov     bl,[stomp_chain]
+        xor     bh,bh
+        cmp     bl,10
+        jae     .one_up
+        shl     bx,1
+        mov     ax,[stomp_chain_table+bx]
+        push    ax
+        call    AddScore
+        jmp     .inc_chain
+.one_up:
+        cmp     byte [lives],MAX_LIVES
+        jae     .inc_chain
+        inc     byte [lives]
+        mov     si,sfx_powerup
+        call    PlaySfx
+.inc_chain:
+        inc     byte [stomp_chain]
+        pop     si
+        pop     bx
+        pop     ax
+        ret
+
+; Name    : EnemyUpdate
+; Purpose : Activate, move, remove enemies; resolve shells and Mario collisions.
+; Inputs  : enemy_*, camera_x, x_int, y_int, player_prev_y, player_prev_vy
+; Outputs : Updates enemies, score, Mario damage/bounce
+; Changes : None
 EnemyUpdate:
         push    ax
         push    bx
+        push    cx
         push    dx
         push    si
+        push    di
         xor     si,si
         xor     bx,bx
+        mov     byte [active_enemy_cnt],0
 .loop:
-        cmp     byte [enemy_active+bx],0
-        jne     .active
+        cmp     byte [enemy_state+bx],ESTATE_DEAD
+        jne     .not_dead
         jmp     near .next_enemy
-.active:
+.not_dead:
+        ; Removal if >32 px left of camera (when camera >= 32)
+        mov     ax,[camera_x]
+        cmp     ax,32
+        jb      .chk_activate
+        sub     ax,32
+        cmp     [enemy_x+si],ax
+        jge     .chk_activate
+        mov     byte [enemy_state+bx],ESTATE_DEAD
+        jmp     near .next_enemy
+
+.chk_activate:
+        cmp     byte [enemy_awake+bx],1
+        je      .is_awake
+        ; Activate within 1 tile (16 px) of screen right/left
+        mov     ax,[camera_x]
+        sub     ax,TILE_SIZE
+        cmp     [enemy_x+si],ax
+        jl      .skip_near_jump
+        mov     ax,[camera_x]
+        add     ax,SCREEN_W+TILE_SIZE
+        cmp     [enemy_x+si],ax
+        jle     .wake_up
+.skip_near_jump:
+        jmp     near .next_enemy
+.wake_up:
+        cmp     byte [active_enemy_cnt],MAX_ACTIVE_ENEMIES
+        jb      .do_wake
+        jmp     near .next_enemy
+.do_wake:
+        mov     byte [enemy_awake+bx],1
+
+.is_awake:
+        inc     byte [active_enemy_cnt]
+
+        ; Handle flattened Goomba timer
+        cmp     byte [enemy_state+bx],ESTATE_FLAT
+        jne     .not_flat
+        dec     byte [enemy_timer+bx]
+        jnz     .flat_stay
+        mov     byte [enemy_state+bx],ESTATE_DEAD
+.flat_stay:
+        jmp     near .next_enemy
+
+.not_flat:
+        ; Decrement shell kick grace timer if > 0
+        cmp     byte [enemy_timer+bx],0
+        je      .no_grace_dec
+        dec     byte [enemy_timer+bx]
+.no_grace_dec:
         inc     byte [enemy_anim+bx]
-        ; Type 0 (Goomba) moves every 2nd frame; Type 1 (Creeper) moves every frame!
-        cmp     byte [enemy_type+bx],1
-        je      .do_move
+        cmp     byte [enemy_state+bx],ESTATE_SHELL_IDLE
+        jne     .not_sh_idle
+        jmp     near .check_collision
+.not_sh_idle:
+        cmp     byte [enemy_state+bx],ESTATE_SHELL_SLIDE
+        jne     .not_sh_slide
+        jmp     near .move_shell
+.not_sh_slide:
+
+        ; Walking enemy speeds:
+        ; Goomba (0) = 0.5 px/f; Creeper (1) = 1 px/f; Koopa (2) = 0.75 px/f (skip every 4th)
+        mov     al,[enemy_type+bx]
+        cmp     al,ETYPE_CREEPER
+        je      .do_walk_1px
+        cmp     al,ETYPE_KOOPA
+        je      .koopa_rate
         test    byte [enemy_anim+bx],1
-        jnz     .check_collision
-.do_move:
+        jz      .do_walk_1px
+        jmp     near .check_collision
+.koopa_rate:
+        mov     al,[enemy_anim+bx]
+        and     al,3
+        cmp     al,3
+        jne     .do_walk_1px
+        jmp     near .check_collision
+.do_walk_1px:
         cmp     byte [enemy_dir+bx],0
-        je      .move_left
-        inc     word [enemy_x+si]
+        je      .walk_left
         mov     ax,[enemy_x+si]
+        inc     ax
+        cmp     byte [enemy_type+bx],ETYPE_KOOPA
+        jne     .walk_r_set
+        cmp     word [enemy_y+si],GROUND_TOP
+        jne     .walk_r_set
+        push    bx
+        mov     bx,ax
+        add     bx,8
+        shr     bx,4
+        cmp     bx,LEVEL_COLS
+        jae     .koopa_pit_r
+        cmp     byte [demo_ground_row+bx],0
+        je      .koopa_pit_r
+        pop     bx
+        jmp     short .walk_r_set
+.koopa_pit_r:
+        pop     bx
+        jmp     short .turn_left
+.walk_r_set:
+        mov     [enemy_x+si],ax
         cmp     ax,[enemy_right+si]
-        jb      .check_collision
+        jae     .turn_left
+        jmp     near .check_collision
+.turn_left:
         mov     byte [enemy_dir+bx],0
-        jmp     .check_collision
-.move_left:
-        dec     word [enemy_x+si]
+        jmp     near .check_collision
+.walk_left:
         mov     ax,[enemy_x+si]
-        cmp     ax,[enemy_left+si]
-        ja      .check_collision
+        cmp     ax,0
+        je      .turn_right
+        dec     ax
+        cmp     byte [enemy_type+bx],ETYPE_KOOPA
+        jne     .walk_l_set
+        cmp     word [enemy_y+si],GROUND_TOP
+        jne     .walk_l_set
+        push    bx
+        mov     bx,ax
+        add     bx,8
+        shr     bx,4
+        cmp     bx,LEVEL_COLS
+        jae     .koopa_pit_l
+        cmp     byte [demo_ground_row+bx],0
+        je      .koopa_pit_l
+        pop     bx
+        jmp     short .walk_l_set
+.koopa_pit_l:
+        pop     bx
+.turn_right:
         mov     byte [enemy_dir+bx],1
+        jmp     near .check_collision
+.walk_l_set:
+        mov     [enemy_x+si],ax
+        cmp     ax,[enemy_left+si]
+        jbe     .turn_right
+        jmp     near .check_collision
+
+.move_shell:
+        ; Sliding shell moves 3 px/frame, bounces off solid pipes/walls/ramps & level ends
+        mov     cx,3
+.shell_step:
+        mov     dx,[enemy_x+si]
+        cmp     byte [enemy_dir+bx],0
+        je      .sh_left
+        inc     word [enemy_x+si]
+        cmp     word [enemy_x+si],MARIO_MAX_X
+        jb      .sh_wall
+        mov     word [enemy_x+si],MARIO_MAX_X
+        mov     byte [enemy_dir+bx],0
+        jmp     .sh_wall
+.sh_left:
+        cmp     word [enemy_x+si],0
+        je      .sh_bounce_r
+        dec     word [enemy_x+si]
+        jmp     .sh_wall
+.sh_bounce_r:
+        mov     byte [enemy_dir+bx],1
+.sh_wall:
+        mov     ax,[enemy_x+si]
+        push    bx
+        mov     bx,[enemy_y+si]
+        sub     bx,TILE_SIZE
+        call    MushCheckSolidAt
+        pop     bx
+        test    al,al
+        jz      .sh_next_step
+        mov     [enemy_x+si],dx
+        xor     byte [enemy_dir+bx],1
+.sh_next_step:
+        loop    .shell_step
+
+        ; Shell vs other walking enemies (+500 each)
+        call    ShellHitEnemies
 
 .check_collision:
-        ; Horizontal overlap
         mov     ax,[x_int]
         add     ax,13
         cmp     ax,[enemy_x+si]
@@ -3468,10 +4436,8 @@ EnemyUpdate:
         jl      .ec_ok2
         jmp     near .next_enemy
 .ec_ok2:
-
-        ; Vertical overlap against [enemy_y - 16 .. enemy_y]
         mov     dx,[enemy_y+si]
-        sub     dx,TILE_SIZE            ; DX = enemy top
+        sub     dx,TILE_SIZE
         mov     ax,[y_int]
         cmp     ax,dx
         jg      .ec_y1
@@ -3485,34 +4451,77 @@ EnemyUpdate:
         sub     ax,TILE_SIZE
 .h_ready:
         cmp     ax,[enemy_y+si]
-        jge     .next_enemy
+        jl      .ec_y2
+        jmp     near .next_enemy
+.ec_y2:
+        ; If stationary shell: touching or stomping kicks it (+400, 8-frame grace)
+        cmp     byte [enemy_state+bx],ESTATE_SHELL_IDLE
+        jne     .not_idle_shell
+        mov     byte [enemy_state+bx],ESTATE_SHELL_SLIDE
+        mov     byte [enemy_timer+bx],8
+        mov     ax,[x_int]
+        cmp     ax,[enemy_x+si]
+        jle     .kick_right
+        mov     byte [enemy_dir+bx],0
+        jmp     .kick_score
+.kick_right:
+        mov     byte [enemy_dir+bx],1
+.kick_score:
+        push    word SHELL_KICK_SCORE
+        call    AddScore
+        push    si
+        mov     si,sfx_stomp
+        call    PlaySfx
+        pop     si
+        jmp     near .next_enemy
 
-        ; Stomp check: falling + previous feet near/above enemy head
+.not_idle_shell:
+        ; Grace frames for freshly kicked shell
+        cmp     byte [enemy_state+bx],ESTATE_SHELL_SLIDE
+        jne     .stomp_test
+        cmp     byte [enemy_timer+bx],0
+        je      .stomp_test
+        jmp     near .next_enemy
+
+.stomp_test:
         cmp     word [player_prev_vy],0
         jle     .side_contact
         mov     ax,dx
-        add     ax,4                    ; 4px generous stomp window
+        add     ax,6
         cmp     [player_prev_y],ax
         jg      .side_contact
         cmp     [y_int],dx
         jl      .side_contact
 
         ; Stomped!
-        mov     byte [enemy_active+bx],0
         mov     word [vel_y],STOMP_BOUNCE_SPEED
         mov     byte [on_ground],0
-        inc     byte [stomp_chain]
-        add     word [score_value],STOMP_SCORE
+        call    AwardStompChain
         push    si
         mov     si,sfx_stomp
         call    PlaySfx
         pop     si
-        jmp     .next_enemy
+
+        cmp     byte [enemy_state+bx],ESTATE_SHELL_SLIDE
+        je      .stop_shell
+        cmp     byte [enemy_type+bx],ETYPE_KOOPA
+        je      .koopa_to_shell
+        ; Goomba / Creeper -> flat for 30 frames (~1 s)
+        mov     byte [enemy_state+bx],ESTATE_FLAT
+        mov     byte [enemy_timer+bx],30
+        jmp     near .next_enemy
+.koopa_to_shell:
+        mov     byte [enemy_state+bx],ESTATE_SHELL_IDLE
+        jmp     near .next_enemy
+.stop_shell:
+        mov     byte [enemy_state+bx],ESTATE_SHELL_IDLE
+        jmp     near .next_enemy
 
 .side_contact:
         call    PlayerHurt
-        cmp     byte [pending_death],0
-        jne     .done
+        cmp     byte [game_state],STATE_PLAYING
+        je      .next_enemy
+        jmp     near .done
 
 .next_enemy:
         add     si,2
@@ -3521,12 +4530,88 @@ EnemyUpdate:
         jae     .done
         jmp     near .loop
 .done:
+        pop     di
         pop     si
         pop     dx
+        pop     cx
         pop     bx
         pop     ax
         ret
 
+; Name    : ShellHitEnemies
+; Purpose : Check sliding shell BX/SI against all other walking enemies (+500 each).
+; Inputs  : BX = shell index, SI = shell word offset
+; Outputs : Marks hit enemies ESTATE_DEAD, awards 500 via AddScore
+; Changes : None
+ShellHitEnemies:
+        push    ax
+        push    cx
+        push    dx
+        push    di
+        xor     di,di
+        xor     cx,cx
+.loop:
+        cmp     cx,bx
+        jne     .not_self
+        jmp     near .next
+.not_self:
+        cmp     byte [enemy_state+di],ESTATE_WALK
+        je      .sh_walk_ok
+        jmp     near .next
+.sh_walk_ok:
+        push    si
+        mov     si,di
+        shl     si,1
+        mov     ax,[enemy_x+si]
+        mov     dx,[enemy_y+si]
+        pop     si
+
+        ; Overlap check
+        mov     [tmp_w1],ax
+        mov     ax,[enemy_x+si]
+        add     ax,14
+        cmp     ax,[tmp_w1]
+        jle     .next
+        mov     ax,[tmp_w1]
+        add     ax,14
+        cmp     [enemy_x+si],ax
+        jge     .next
+
+        sub     dx,TILE_SIZE
+        mov     ax,[enemy_y+si]
+        cmp     ax,dx
+        jle     .next
+        sub     ax,TILE_SIZE
+        add     dx,TILE_SIZE
+        cmp     ax,dx
+        jge     .next
+
+        ; Hit!
+        mov     byte [enemy_state+di],ESTATE_DEAD
+        push    word SHELL_KILL_SCORE
+        call    AddScore
+        push    si
+        mov     si,sfx_stomp
+        call    PlaySfx
+        pop     si
+.next:
+        inc     di
+        inc     cx
+        cmp     di,ENEMY_COUNT
+        jae     .sh_done
+        jmp     near .loop
+.sh_done:
+        pop     di
+        pop     dx
+        pop     cx
+        pop     ax
+        ret
+
+; Name    : EnemyDraw
+; Purpose : Draw all non-dead enemies inside the visible screen.
+; Inputs  : enemy_*, camera_x
+; Outputs : Frame buffer
+; Changes : None
 EnemyDraw:
         push    ax
         push    bx
@@ -3535,38 +4620,65 @@ EnemyDraw:
         xor     si,si
         xor     bx,bx
 .loop:
-        cmp     byte [enemy_active+bx],0
-        je      .next_enemy
+        cmp     byte [enemy_state+bx],ESTATE_DEAD
+        jne     .ed_alive
+        jmp     near .next_enemy
+.ed_alive:
         mov     ax,[enemy_x+si]
         sub     ax,[camera_x]
         cmp     ax,-TILE_SIZE
-        jle     .next_enemy
+        jg      .ed_x1
+        jmp     near .next_enemy
+.ed_x1:
         cmp     ax,SCREEN_W
-        jge     .next_enemy
+        jl      .ed_x2
+        jmp     near .next_enemy
+.ed_x2:
 
         mov     dx,[enemy_y+si]
         sub     dx,TILE_SIZE
         push    ax
         push    dx
-        ; Select sprite & walking animation frame
-        cmp     byte [enemy_type+bx],1
-        je      .creeper_spr
+
+        cmp     byte [enemy_state+bx],ESTATE_FLAT
+        je      .draw_flat
+        cmp     byte [enemy_state+bx],ESTATE_SHELL_IDLE
+        jae     .draw_shell
+
+        cmp     byte [enemy_type+bx],ETYPE_KOOPA
+        je      .draw_koopa
+        cmp     byte [enemy_type+bx],ETYPE_CREEPER
+        je      .draw_creeper
         test    byte [enemy_anim+bx],8
         jnz     .g2
         push    word spr_goomba_1
-        jmp     .draw
+        jmp     .draw_flags
 .g2:
         push    word spr_goomba_2
-        jmp     .draw
-.creeper_spr:
+        jmp     .draw_flags
+.draw_creeper:
         test    byte [enemy_anim+bx],4
         jnz     .c2
         push    word spr_creeper_1
-        jmp     .draw
+        jmp     .draw_flags
 .c2:
         push    word spr_creeper_2
-.draw:
-        push    word 0
+        jmp     .draw_flags
+.draw_koopa:
+        push    word spr_koopa
+        jmp     .draw_flags
+.draw_flat:
+        push    word spr_goomba_flat
+        jmp     .draw_flags
+.draw_shell:
+        push    word spr_shell
+.draw_flags:
+        xor     dx,dx
+        cmp     byte [enemy_dir+bx],0
+        jne     .no_flip
+        or      dx,SPR_MIRROR
+.no_flip:
+        push    dx
         call    DrawSprite
 .next_enemy:
         add     si,2
@@ -3582,9 +4694,39 @@ EnemyDraw:
         ret
 
 ; ============================================================================
-;                       HUD & OFFSCREEN TEXT RENDERER
+;                       32-BIT SCORE, HUD & BITMAP TEXT
 ; ============================================================================
-; DrawCharXY(x, y, char, color, scale) - fast direct framebuffer glyph plot
+
+; Name    : AddScore
+; Purpose : Add 16-bit points to 32-bit score (ADD/ADC), clamped at 999,999.
+; Inputs  : Stack [bp+4] = points (word)
+; Outputs : score_lo, score_hi
+; Changes : None
+AddScore:
+        push    bp
+        mov     bp,sp
+        push    ax
+        mov     ax,[bp+4]
+        add     [score_lo],ax
+        adc     word [score_hi],0
+        cmp     word [score_hi],MAX_SCORE_HI
+        jb      .done
+        ja      .clamp
+        cmp     word [score_lo],MAX_SCORE_LO
+        jbe     .done
+.clamp:
+        mov     word [score_hi],MAX_SCORE_HI
+        mov     word [score_lo],MAX_SCORE_LO
+.done:
+        pop     ax
+        pop     bp
+        ret     2
+
+; Name    : DrawCharXY
+; Purpose : Plot 8x8 (scale 1) or 16x16 (scale 2) ASCII glyph into frame buffer.
+; Inputs  : Stack [bp+12]=x, [bp+10]=y, [bp+8]=char, [bp+6]=color, [bp+4]=scale
+; Outputs : Frame buffer
+; Changes : None
 DrawCharXY:
         push    bp
         mov     bp,sp
@@ -3596,14 +4738,13 @@ DrawCharXY:
         push    di
         push    es
 
-        ; Bounds check (fast reject if clipped)
-        mov     cx,[bp+4]               ; scale (1 or 2)
+        mov     cx,[bp+4]
         mov     ax,8
         cmp     cx,2
         jne     .dim_ok
         mov     ax,16
 .dim_ok:
-        mov     bx,[bp+12]              ; x
+        mov     bx,[bp+12]
         test    bx,bx
         jns     .cx_ok1
         jmp     near .done
@@ -3614,8 +4755,7 @@ DrawCharXY:
         jle     .cx_ok2
         jmp     near .done
 .cx_ok2:
-
-        mov     bx,[bp+10]              ; y
+        mov     bx,[bp+10]
         test    bx,bx
         jns     .cy_ok1
         jmp     near .done
@@ -3626,8 +4766,7 @@ DrawCharXY:
         jle     .cy_ok2
         jmp     near .done
 .cy_ok2:
-
-        mov     al,[bp+8]               ; ASCII char
+        mov     al,[bp+8]
         cmp     al,'a'
         jb      .no_upper
         cmp     al,'z'
@@ -3647,7 +4786,6 @@ DrawCharXY:
         mov     si,ax
         add     si,font_glyphs
 
-        ; DI = y * 320 + x
         mov     di,bx
         shl     di,8
         shl     bx,6
@@ -3655,9 +4793,9 @@ DrawCharXY:
         add     di,[bp+12]
         mov     es,[fb_seg]
 
-        mov     dl,[bp+6]               ; color
-        mov     dh,dl                   ; DX = color:color for 2x2 word writes
-        mov     bl,8                    ; 8 glyph rows
+        mov     dl,[bp+6]
+        mov     dh,dl
+        mov     bl,8
         cmp     word [bp+4],2
         je      .row_2x
 
@@ -3692,7 +4830,6 @@ DrawCharXY:
         add     di,(SCREEN_W*2)-16
         dec     bl
         jnz     .row_2x
-
 .done:
         pop     es
         pop     di
@@ -3704,7 +4841,11 @@ DrawCharXY:
         pop     bp
         ret     10
 
-; DrawTextShadow(x, y, str_ptr, color) - crisp 8x8 text with black drop shadow
+; Name    : DrawTextShadow
+; Purpose : Draw zero-terminated ASCII string at (x,y) with 1px black drop shadow.
+; Inputs  : Stack [bp+10]=x, [bp+8]=y, [bp+6]=str_ptr, [bp+4]=color
+; Outputs : Frame buffer
+; Changes : None
 DrawTextShadow:
         push    bp
         mov     bp,sp
@@ -3713,9 +4854,9 @@ DrawTextShadow:
         push    cx
         push    dx
         push    si
-        mov     ax,[bp+10]              ; x
-        mov     bx,[bp+8]               ; y
-        mov     si,[bp+6]               ; str
+        mov     ax,[bp+10]
+        mov     bx,[bp+8]
+        mov     si,[bp+6]
 .loop:
         mov     cl,[si]
         test    cl,cl
@@ -3724,7 +4865,6 @@ DrawTextShadow:
         cmp     cl,' '
         je      .adv
         xor     ch,ch
-        ; shadow
         mov     dx,ax
         inc     dx
         push    dx
@@ -3735,7 +4875,6 @@ DrawTextShadow:
         push    word C_BLACK
         push    word 1
         call    DrawCharXY
-        ; foreground
         push    ax
         push    bx
         push    cx
@@ -3754,7 +4893,11 @@ DrawTextShadow:
         pop     bp
         ret     8
 
-; DrawBigTextShadow(x, y, str_ptr, color) - 16x16 chunky banner text
+; Name    : DrawBigTextShadow
+; Purpose : Draw 2x scaled (16x16) ASCII banner string with 2px shadow.
+; Inputs  : Stack [bp+10]=x, [bp+8]=y, [bp+6]=str_ptr, [bp+4]=color
+; Outputs : Frame buffer
+; Changes : None
 DrawBigTextShadow:
         push    bp
         mov     bp,sp
@@ -3784,7 +4927,6 @@ DrawBigTextShadow:
         push    word C_BLACK
         push    word 2
         call    DrawCharXY
-
         push    ax
         push    bx
         push    cx
@@ -3803,7 +4945,11 @@ DrawBigTextShadow:
         pop     bp
         ret     8
 
-; DrawNumberShadow(x, y, value, digits, color)
+; Name    : DrawNumberShadow
+; Purpose : Draw 16-bit zero-padded decimal number via repeated division by 10.
+; Inputs  : Stack [bp+12]=x, [bp+10]=y, [bp+8]=value, [bp+6]=digits, [bp+4]=color
+; Outputs : Frame buffer
+; Changes : None
 DrawNumberShadow:
         push    bp
         mov     bp,sp
@@ -3813,8 +4959,8 @@ DrawNumberShadow:
         push    dx
         push    si
         push    di
-        mov     ax,[bp+8]               ; value
-        mov     cx,[bp+6]               ; digits
+        mov     ax,[bp+8]
+        mov     cx,[bp+6]
         mov     di,cx
         mov     bx,10
 .split:
@@ -3823,8 +4969,8 @@ DrawNumberShadow:
         push    dx
         loop    .split
         mov     cx,di
-        mov     ax,[bp+12]              ; x
-        mov     bx,[bp+10]              ; y
+        mov     ax,[bp+12]
+        mov     bx,[bp+10]
 .show:
         pop     dx
         add     dx,'0'
@@ -3838,7 +4984,6 @@ DrawNumberShadow:
         push    word C_BLACK
         push    word 1
         call    DrawCharXY
-
         push    ax
         push    bx
         push    dx
@@ -3856,145 +5001,184 @@ DrawNumberShadow:
         pop     bp
         ret     10
 
-DrawLives:
+; Name    : DrawNumber32Shadow
+; Purpose : Draw 32-bit zero-padded decimal number via 32-bit div by 10 (stack digits).
+; Inputs  : Stack [bp+14]=x,[bp+12]=y,[bp+10]=lo,[bp+8]=hi,[bp+6]=digits,[bp+4]=color
+; Outputs : Frame buffer
+; Changes : None
+DrawNumber32Shadow:
+        push    bp
+        mov     bp,sp
         push    ax
         push    bx
         push    cx
-        xor     cx,cx
-        mov     cl,[lives]
-        test    cl,cl
-        jnz     .has_lives
-        jmp     near .done
-.has_lives:
-        cmp     cl,3
-        jbe     .draw_icons
-        ; >3 lives: draw 1 heart + 'xN'
-        push    word 74
-        push    word 10
-        push    word spr_heart
-        push    word 0
-        call    DrawSprite
-        push    word 92
-        push    word 13
+        push    dx
+        push    si
+        push    di
+
+        mov     si,[bp+10]              ; low word
+        mov     di,[bp+8]               ; high word
+        mov     cx,[bp+6]               ; digits
+        mov     bx,10
+.split32:
+        xor     dx,dx
+        mov     ax,di
+        div     bx
+        mov     di,ax                   ; new hi
+        mov     ax,si
+        div     bx
+        mov     si,ax                   ; new lo
+        push    dx                      ; remainder digit
+        loop    .split32
+
+        mov     cx,[bp+6]               ; digit count
+        mov     ax,[bp+14]              ; x
+        mov     bx,[bp+12]              ; y
+.show32:
+        pop     dx
+        add     dx,'0'
+        mov     si,ax
+        inc     si
+        push    si
+        mov     si,bx
+        inc     si
+        push    si
+        push    dx
+        push    word C_BLACK
+        push    word 1
+        call    DrawCharXY
+        push    ax
+        push    bx
+        push    dx
+        push    word [bp+4]
+        push    word 1
+        call    DrawCharXY
+        add     ax,8
+        loop    .show32
+
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret     12
+
+; Name    : DrawHUD
+; Purpose : Draw top 16-px HUD: SCORE, COINS, WORLD 1-1, TIME, LIVES, HEALTH (2 hearts).
+; Inputs  : score_lo/hi, coin_count, time_left, lives, form
+; Outputs : Frame buffer
+; Changes : None
+DrawHUD:
+        push    ax
+        ; SCORE (x=6)
+        push    word 6
+        push    word 1
+        push    word str_hud_score
+        push    word C_WHITE
+        call    DrawTextShadow
+        push    word 6
+        push    word 9
+        push    word [score_lo]
+        push    word [score_hi]
+        push    word 6
+        push    word C_YELLOW
+        call    DrawNumber32Shadow
+
+        ; COINS (x=64)
+        push    word 64
+        push    word 1
+        push    word str_hud_coins
+        push    word C_WHITE
+        call    DrawTextShadow
+        push    word 64
+        push    word 9
+        push    word str_x_prefix
+        push    word C_YELLOW
+        call    DrawTextShadow
+        push    word 72
+        push    word 9
+        push    word [coin_count]
+        push    word 2
+        push    word C_YELLOW
+        call    DrawNumberShadow
+
+        ; WORLD 1-1 (x=112)
+        push    word 112
+        push    word 1
+        push    word str_hud_world
+        push    word C_WHITE
+        call    DrawTextShadow
+        push    word 116
+        push    word 9
+        push    word str_world_1_1
+        push    word C_CYAN
+        call    DrawTextShadow
+
+        ; TIME (x=162)
+        push    word 162
+        push    word 1
+        push    word str_hud_time
+        push    word C_WHITE
+        call    DrawTextShadow
+        push    word 166
+        push    word 9
+        push    word [time_left]
+        push    word 3
+        push    word C_LGREEN
+        call    DrawNumberShadow
+
+        ; LIVES (x=204)
+        push    word 204
+        push    word 1
+        push    word str_hud_lives
+        push    word C_WHITE
+        call    DrawTextShadow
+        push    word 208
+        push    word 9
         push    word str_x_prefix
         push    word C_WHITE
         call    DrawTextShadow
         mov     al,[lives]
         xor     ah,ah
-        push    word 100
-        push    word 13
+        push    word 216
+        push    word 9
         push    ax
-        push    word 1
-        push    word C_YELLOW
+        push    word 2
+        push    word C_WHITE
         call    DrawNumberShadow
-        jmp     .done
-.draw_icons:
-        mov     bx,72
-.draw:
-        push    bx
-        push    word 10
+
+        ; HEALTH: 2 hearts (Small = 1 filled + 1 empty; Super = 2 filled)
+        push    word 256
+        push    word 1
+        push    word str_hud_health
+        push    word C_WHITE
+        call    DrawTextShadow
+        push    word 260
+        push    word 7
         push    word spr_heart
         push    word 0
         call    DrawSprite
-        add     bx,15
-        loop    .draw
-.done:
-        pop     cx
-        pop     bx
+        push    word 278
+        push    word 7
+        cmp     byte [form],0
+        je      .empty_h2
+        push    word spr_heart
+        jmp     .draw_h2
+.empty_h2:
+        push    word spr_heart_empty
+.draw_h2:
+        push    word 0
+        call    DrawSprite
         pop     ax
         ret
 
-; ComputeCurrentPage -> AX = 1..32
-ComputeCurrentPage:
-        push    bx
-        push    dx
-        mov     ax,[x_int]
-        xor     dx,dx
-        mov     bx,SCREEN_W
-        div     bx
-        inc     ax
-        cmp     ax,PAGES_TOTAL
-        jbe     .ok
-        mov     ax,PAGES_TOTAL
-.ok:
-        pop     dx
-        pop     bx
-        ret
-
-DrawHUD:
-        push    ax
-        ; Col 1: SCORE
-        push    word 8
-        push    word 4
-        push    word str_hud_score
-        push    word C_WHITE
-        call    DrawTextShadow
-        push    word 8
-        push    word 13
-        push    word [score_value]
-        push    word 6
-        push    word C_YELLOW
-        call    DrawNumberShadow
-
-        ; Col 2: LIVES label (icons drawn by DrawLives)
-        push    word 74
-        push    word 4
-        push    word str_hud_lives
-        push    word C_WHITE
-        call    DrawTextShadow
-
-        ; Col 3: COINS
-        push    word 140
-        push    word 4
-        push    word str_hud_coins
-        push    word C_WHITE
-        call    DrawTextShadow
-        push    word 140
-        push    word 13
-        push    word str_x_prefix
-        push    word C_YELLOW
-        call    DrawTextShadow
-        push    word 148
-        push    word 13
-        push    word [coin_count]
-        push    word 3
-        push    word C_YELLOW
-        call    DrawNumberShadow
-
-        ; Col 4: PAGE XX/32
-        push    word 198
-        push    word 4
-        push    word str_hud_page
-        push    word C_WHITE
-        call    DrawTextShadow
-        call    ComputeCurrentPage
-        push    word 198
-        push    word 13
-        push    ax
-        push    word 2
-        push    word C_CYAN
-        call    DrawNumberShadow
-        push    word 214
-        push    word 13
-        push    word str_slash_32
-        push    word C_WHITE
-        call    DrawTextShadow
-
-        ; Col 5: TIME
-        push    word 268
-        push    word 4
-        push    word str_hud_time
-        push    word C_WHITE
-        call    DrawTextShadow
-        push    word 276
-        push    word 13
-        push    word [time_left]
-        push    word 3
-        push    word C_LGREEN
-        call    DrawNumberShadow
-        pop     ax
-        ret
-
+; Name    : DrawPauseBanner
+; Purpose : Draw centered PAUSED overlay box.
+; Inputs  : None
+; Outputs : Frame buffer
+; Changes : None
 DrawPauseBanner:
         push    word 104
         push    word 82
@@ -4012,42 +5196,16 @@ DrawPauseBanner:
         ret
 
 ; ============================================================================
-;                       START, DEATH & END SCREENS
+;                       MENU & END SCREEN FRAMES
 ; ============================================================================
-; WaitScreenEnterOrEsc(min_lock_ticks) -> AL = 0 (ENTER) or 1 (ESC)
-WaitTickAndCheckKeys:
-        push    bx
-.wait:
-        hlt
-        mov     ax,[tick_count]
-        cmp     ax,[last_tick]
-        je      .wait
-        mov     [last_tick],ax
-        pop     bx
-        ret
 
-; StartScreen: vibrant animated title card -> ENTER starts, ESC exits
-StartScreen:
-        push    bx
-        push    cx
-        push    dx
-        mov     word [camera_x],0
-        mov     ax,[tick_count]
-        mov     [last_tick],ax
-
-.loop:
-        call    WaitTickAndCheckKeys
-        cmp     byte [key_state+SC_ESC],0
-        je      .chk_enter
-        mov     al,1
-        jmp     near .out
-.chk_enter:
-        cmp     byte [key_state+SC_ENTER],0
-        je      .draw_start
-        jmp     near .wait_release
-
-.draw_start:
-        ; Draw scenic Mario backdrop
+; Name    : DrawTitleFrame
+; Purpose : Draw scenic Title screen with Up/Down selectable START GAME and EXIT.
+; Inputs  : menu_sel, anim_global
+; Outputs : Frame buffer
+; Changes : None
+DrawTitleFrame:
+        push    ax
         call    ClearFrame
         call    DrawClouds
         push    word 12
@@ -4056,7 +5214,6 @@ StartScreen:
         call    DrawBushWorld
         call    DrawGround
 
-        ; Decorative green pipe on right
         push    word 256
         push    word 128
         push    word 32
@@ -4087,31 +5244,6 @@ StartScreen:
         push    word 6
         push    word C_GRASS
         call    FillRect
-        push    word 256
-        push    word 121
-        push    word 7
-        push    word 6
-        push    word C_LGREEN
-        call    FillRect
-
-        ; Decorative bricks, ? block, coins, Mario, Goomba
-        push    word 112
-        push    word 100
-        push    word tile_brick_wall
-        call    DrawTile16
-        push    word 128
-        push    word 100
-        push    word spr_question
-        call    DrawTile16
-        push    word 144
-        push    word 100
-        push    word tile_brick_wall
-        call    DrawTile16
-        push    word 128
-        push    word 80
-        push    word spr_coin
-        push    word 0
-        call    DrawSprite
 
         push    word 52
         push    word 144
@@ -4124,225 +5256,152 @@ StartScreen:
         push    word 0
         call    DrawSprite
 
-        ; Title Banner Box
+        ; Title Card
         push    word 22
         push    word 14
         push    word 276
-        push    word 58
+        push    word 54
         push    word C_DARK_BG
         push    word C_OUTLINE
         push    word C_YELLOW
         call    DrawPanelBox
-
         push    word 72
-        push    word 24
+        push    word 22
         push    word str_title_main
         push    word C_RED
         call    DrawBigTextShadow
         push    word 76
-        push    word 50
+        push    word 48
         push    word str_title_sub
         push    word C_CYAN
         call    DrawTextShadow
 
-        ; Blinking "PRESS ENTER TO START"
-        test    word [anim_global],16
-        jnz     .skip_blink
-        push    word 80
-        push    word 78
-        push    word str_press_enter_start
+        ; Menu Box: START GAME / EXIT
+        push    word 88
+        push    word 76
+        push    word 144
+        push    word 48
+        push    word C_DARK_BG
+        push    word C_OUTLINE
+        push    word C_WHITE
+        call    DrawPanelBox
+
+        cmp     byte [menu_sel],0
+        jne     .sel_exit
+        push    word 100
+        push    word 86
+        push    word str_menu_arrow
         push    word C_YELLOW
         call    DrawTextShadow
-.skip_blink:
-        ; Controls card in bottom strip
+        push    word 116
+        push    word 86
+        push    word str_menu_start
+        push    word C_YELLOW
+        call    DrawTextShadow
+        push    word 116
+        push    word 104
+        push    word str_menu_exit
+        push    word C_WHITE
+        call    DrawTextShadow
+        jmp     .menu_done
+.sel_exit:
+        push    word 116
+        push    word 86
+        push    word str_menu_start
+        push    word C_WHITE
+        call    DrawTextShadow
+        push    word 100
+        push    word 104
+        push    word str_menu_arrow
+        push    word C_YELLOW
+        call    DrawTextShadow
+        push    word 116
+        push    word 104
+        push    word str_menu_exit
+        push    word C_YELLOW
+        call    DrawTextShadow
+.menu_done:
         push    word 24
         push    word 192
         push    word str_controls_bar
         push    word C_WHITE
         call    DrawTextShadow
-
-        call    PresentFrame
-        jmp     near .loop
-
-.wait_release:
-        call    WaitTickAndCheckKeys
-        cmp     byte [key_state+SC_ENTER],0
-        jne     .wait_release
-        xor     al,al
-.out:
-        pop     dx
-        pop     cx
-        pop     bx
+        pop     ax
         ret
 
-; DeathScreen: shown when Mario loses a life (lives > 0)
-; Displays remaining lives, score achieved, coins & page reached
-DeathScreen:
-        push    bx
-        push    cx
-        push    dx
-        mov     byte [screen_lock],15
-        mov     ax,[tick_count]
-        mov     [last_tick],ax
-
-.loop:
-        call    WaitTickAndCheckKeys
-        cmp     byte [key_state+SC_ESC],0
-        je      .chk_lock
-        mov     al,1
-        jmp     near .out
-.chk_lock:
-        cmp     byte [screen_lock],0
-        je      .chk_enter
-        dec     byte [screen_lock]
-        jmp     .draw
-.chk_enter:
-        cmp     byte [key_state+SC_ENTER],0
-        je      .draw
-        jmp     near .wait_release
-
-.draw:
+; Name    : DrawLifeLostFrame
+; Purpose : Draw Life-Lost screen showing WORLD 1-1, Mario icon, lives left, score.
+; Inputs  : lives, score_lo/hi
+; Outputs : Frame buffer
+; Changes : None
+DrawLifeLostFrame:
+        push    ax
         mov     al,C_BLACK
         call    ClearBufferColor
-
-        ; Crimson & Gold framed panel
+        push    word 28
         push    word 24
-        push    word 20
-        push    word 272
-        push    word 160
+        push    word 264
+        push    word 152
         push    word C_DARK_BG
         push    word C_RED
         push    word C_YELLOW
         call    DrawPanelBox
 
-        push    word 72
-        push    word 32
-        push    word str_you_died
-        push    word C_RED
+        push    word 88
+        push    word 40
+        push    word str_world_banner
+        push    word C_WHITE
         call    DrawBigTextShadow
 
-        ; Draw Remaining Lives label + heart icons + digit
-        push    word 52
-        push    word 68
-        push    word str_lives_rem
+        push    word 104
+        push    word 84
+        push    word spr_small_stand
+        push    word 0
+        call    DrawSprite
+        push    word 136
+        push    word 88
+        push    word str_x_prefix
         push    word C_WHITE
         call    DrawTextShadow
         mov     al,[lives]
         xor     ah,ah
-        push    word 204
-        push    word 68
+        push    word 156
+        push    word 88
         push    ax
-        push    word 1
+        push    word 2
         push    word C_YELLOW
         call    DrawNumberShadow
 
-        xor     cx,cx
-        mov     cl,[lives]
-        mov     bx,222
-.heart_loop:
-        push    bx
-        push    word 65
-        push    word spr_heart
-        push    word 0
-        call    DrawSprite
-        add     bx,15
-        loop    .heart_loop
+        push    word 112
+        push    word 118
+        push    word str_lives_left_msg
+        push    word C_YELLOW
+        call    DrawTextShadow
 
-        ; Score Achieved
-        push    word 52
-        push    word 92
+        push    word 68
+        push    word 144
         push    word str_score_ach
         push    word C_WHITE
         call    DrawTextShadow
-        push    word 204
-        push    word 92
-        push    word [score_value]
+        push    word 212
+        push    word 144
+        push    word [score_lo]
+        push    word [score_hi]
         push    word 6
         push    word C_CYAN
-        call    DrawNumberShadow
-
-        ; Coins & Page Reached
-        push    word 52
-        push    word 114
-        push    word str_coins_col
-        push    word C_WHITE
-        call    DrawTextShadow
-        push    word 204
-        push    word 114
-        push    word [coin_count]
-        push    word 3
-        push    word C_YELLOW
-        call    DrawNumberShadow
-
-        push    word 52
-        push    word 134
-        push    word str_page_reach
-        push    word C_WHITE
-        call    DrawTextShadow
-        call    ComputeCurrentPage
-        push    word 204
-        push    word 134
-        push    ax
-        push    word 2
-        push    word C_LGREEN
-        call    DrawNumberShadow
-        push    word 220
-        push    word 134
-        push    word str_slash_32
-        push    word C_WHITE
-        call    DrawTextShadow
-
-        test    word [anim_global],16
-        jnz     .skip_prompt
-        push    word 68
-        push    word 158
-        push    word str_press_enter_cont
-        push    word C_LGREEN
-        call    DrawTextShadow
-.skip_prompt:
-        call    PresentFrame
-        jmp     near .loop
-
-.wait_release:
-        call    WaitTickAndCheckKeys
-        cmp     byte [key_state+SC_ENTER],0
-        jne     .wait_release
-        xor     al,al
-.out:
-        pop     dx
-        pop     cx
-        pop     bx
+        call    DrawNumber32Shadow
+        pop     ax
         ret
 
-; GameOverScreen: End Screen when all lives are gone (lives == 0)
-GameOverScreen:
-        push    bx
-        push    cx
-        push    dx
-        mov     byte [screen_lock],15
-        mov     ax,[tick_count]
-        mov     [last_tick],ax
-
-.loop:
-        call    WaitTickAndCheckKeys
-        cmp     byte [key_state+SC_ESC],0
-        je      .chk_lock
-        mov     al,1
-        jmp     near .out
-.chk_lock:
-        cmp     byte [screen_lock],0
-        je      .chk_enter
-        dec     byte [screen_lock]
-        jmp     .draw
-.chk_enter:
-        cmp     byte [key_state+SC_ENTER],0
-        je      .draw
-        jmp     near .wait_release
-
-.draw:
+; Name    : DrawGameOverFrame
+; Purpose : Draw Game Over screen with final 32-bit score, coins, and Enter prompt.
+; Inputs  : score_lo/hi, coin_count
+; Outputs : Frame buffer
+; Changes : None
+DrawGameOverFrame:
+        push    ax
         mov     al,C_BLACK
         call    ClearBufferColor
-
         push    word 20
         push    word 16
         push    word 280
@@ -4352,140 +5411,69 @@ GameOverScreen:
         push    word C_RED
         call    DrawPanelBox
 
-        ; Flanking Goomba & Creeper sprites
-        push    word 38
-        push    word 32
-        push    word spr_goomba_1
-        push    word 0
-        call    DrawSprite
-        push    word 266
-        push    word 32
-        push    word spr_creeper_1
-        push    word 0
-        call    DrawSprite
-
         push    word 88
-        push    word 30
+        push    word 32
         push    word str_gameover_big
         push    word C_RED
         call    DrawBigTextShadow
 
-        push    word 48
-        push    word 68
+        push    word 52
+        push    word 74
         push    word str_lives_rem
         push    word C_WHITE
         call    DrawTextShadow
         push    word 208
-        push    word 68
+        push    word 74
         push    word 0
-        push    word 1
+        push    word 2
         push    word C_RED
         call    DrawNumberShadow
 
-        push    word 48
-        push    word 90
+        push    word 52
+        push    word 98
         push    word str_score_ach
         push    word C_WHITE
         call    DrawTextShadow
         push    word 208
-        push    word 90
-        push    word [score_value]
+        push    word 98
+        push    word [score_lo]
+        push    word [score_hi]
         push    word 6
         push    word C_YELLOW
-        call    DrawNumberShadow
+        call    DrawNumber32Shadow
 
-        push    word 48
-        push    word 112
+        push    word 52
+        push    word 122
         push    word str_coins_col
         push    word C_WHITE
         call    DrawTextShadow
         push    word 208
-        push    word 112
+        push    word 122
         push    word [coin_count]
-        push    word 3
+        push    word 2
         push    word C_YELLOW
         call    DrawNumberShadow
 
-        push    word 48
-        push    word 134
-        push    word str_page_reach
-        push    word C_WHITE
-        call    DrawTextShadow
-        call    ComputeCurrentPage
-        push    word 208
-        push    word 134
-        push    ax
-        push    word 2
-        push    word C_CYAN
-        call    DrawNumberShadow
-        push    word 224
-        push    word 134
-        push    word str_slash_32
-        push    word C_WHITE
-        call    DrawTextShadow
-
         test    word [anim_global],16
-        jnz     .skip_prompt
+        jnz     .skip_p
         push    word 76
-        push    word 160
+        push    word 158
         push    word str_press_enter_title
         push    word C_LGREEN
         call    DrawTextShadow
-.skip_prompt:
-        call    PresentFrame
-        jmp     near .loop
-
-.wait_release:
-        call    WaitTickAndCheckKeys
-        cmp     byte [key_state+SC_ENTER],0
-        jne     .wait_release
-        xor     al,al
-.out:
-        pop     dx
-        pop     cx
-        pop     bx
+.skip_p:
+        pop     ax
         ret
 
-; LevelCompleteScreen: Victory End Screen on clearing all 32 pages
-LevelCompleteScreen:
-        push    bx
-        push    cx
-        push    dx
-
-        ; Compute time bonus = time_left * 50 (add once)
-        mov     ax,[time_left]
-        mov     bx,50
-        mul     bx
-        mov     [time_bonus],ax
-        mov     ax,[score_value]
-        mov     [base_score_tmp],ax
-        mov     ax,[time_bonus]
-        add     [score_value],ax
-
-        mov     byte [screen_lock],15
-        mov     ax,[tick_count]
-        mov     [last_tick],ax
-
-.loop:
-        call    WaitTickAndCheckKeys
-        cmp     byte [key_state+SC_ESC],0
-        je      .chk_lock
-        mov     al,1
-        jmp     near .out
-.chk_lock:
-        cmp     byte [screen_lock],0
-        je      .chk_enter
-        dec     byte [screen_lock]
-        jmp     .draw
-.chk_enter:
-        cmp     byte [key_state+SC_ENTER],0
-        je      .draw
-        jmp     near .wait_release
-
-.draw:
+; Name    : DrawLevelCompleteFrame
+; Purpose : Draw Level Complete screen with base score, coins, time bonus, final score.
+; Inputs  : base_score_lo/hi, coin_count, time_bonus, score_lo/hi, lives
+; Outputs : Frame buffer
+; Changes : None
+DrawLevelCompleteFrame:
+        push    ax
         mov     al,C_BLACK
         call    ClearBufferColor
-
         push    word 16
         push    word 12
         push    word 288
@@ -4494,23 +5482,6 @@ LevelCompleteScreen:
         push    word C_YELLOW
         push    word C_LGREEN
         call    DrawPanelBox
-
-        ; Decorative icons
-        push    word 32
-        push    word 26
-        push    word spr_mushroom
-        push    word 0
-        call    DrawSprite
-        push    word 272
-        push    word 26
-        push    word spr_coin
-        push    word 0
-        call    DrawSprite
-        push    word 32
-        push    word 154
-        push    word spr_small_jump
-        push    word 0
-        call    DrawSprite
 
         push    word 96
         push    word 22
@@ -4530,10 +5501,11 @@ LevelCompleteScreen:
         call    DrawTextShadow
         push    word 206
         push    word 68
-        push    word [base_score_tmp]
+        push    word [base_score_lo]
+        push    word [base_score_hi]
         push    word 6
         push    word C_WHITE
-        call    DrawNumberShadow
+        call    DrawNumber32Shadow
 
         push    word 44
         push    word 86
@@ -4543,7 +5515,7 @@ LevelCompleteScreen:
         push    word 206
         push    word 86
         push    word [coin_count]
-        push    word 3
+        push    word 2
         push    word C_YELLOW
         call    DrawNumberShadow
 
@@ -4566,45 +5538,21 @@ LevelCompleteScreen:
         call    DrawTextShadow
         push    word 206
         push    word 122
-        push    word [score_value]
+        push    word [score_lo]
+        push    word [score_hi]
         push    word 6
         push    word C_YELLOW
-        call    DrawNumberShadow
-
-        push    word 44
-        push    word 140
-        push    word str_lives_rem
-        push    word C_WHITE
-        call    DrawTextShadow
-        mov     al,[lives]
-        xor     ah,ah
-        push    word 206
-        push    word 140
-        push    ax
-        push    word 1
-        push    word C_LGREEN
-        call    DrawNumberShadow
+        call    DrawNumber32Shadow
 
         test    word [anim_global],16
-        jnz     .skip_prompt
+        jnz     .skip_p
         push    word 76
-        push    word 164
+        push    word 160
         push    word str_press_enter_title
         push    word C_CYAN
         call    DrawTextShadow
-.skip_prompt:
-        call    PresentFrame
-        jmp     near .loop
-
-.wait_release:
-        call    WaitTickAndCheckKeys
-        cmp     byte [key_state+SC_ENTER],0
-        jne     .wait_release
-        xor     al,al
-.out:
-        pop     dx
-        pop     cx
-        pop     bx
+.skip_p:
+        pop     ax
         ret
 
 ; ============================================================================
@@ -4612,7 +5560,6 @@ LevelCompleteScreen:
 ; ============================================================================
 msg_no_memory   db  'Not enough free memory for the frame buffer.',13,10,'$'
 
-; ---- system / interrupt / screen state -------------------------------------
 fb_seg          dw  0
 old_kb_off      dw  0
 old_kb_seg      dw  0
@@ -4623,10 +5570,24 @@ anim_global     dw  0
 bios_acc        dw  0
 ext_pending     db  0
 paused          db  0
-pending_death   db  0
-screen_lock     db  0
 
-; ---- audio state -----------------------------------------------------------
+game_state      db  STATE_TITLE
+menu_sel        db  0
+death_timer     db  0
+life_timer      db  0
+win_timer       db  0
+
+state_table:
+        dw  StateTitle
+        dw  StatePlaying
+        dw  StatePaused
+        dw  StateDying
+        dw  StateLifeLost
+        dw  StateWinSequence
+        dw  StateLevelComplete
+        dw  StateGameOver
+        dw  StateExit
+
 music_enabled   db  0
 note_index      dw  0
 note_timer      dw  0
@@ -4634,14 +5595,18 @@ sfx_active      db  0
 sfx_ptr         dw  0
 sfx_timer       dw  0
 
-; ---- keyboard table & latches ----------------------------------------------
 key_state       times 128 db 0
 p_latch         db  0
 s_latch         db  0
 h_latch         db  0
+t_latch         db  0
+c_latch         db  0
+esc_latch       db  0
+up_latch        db  0
+down_latch      db  0
+enter_latch     db  0
 jump_latch      db  0
 
-; ---- hero state ------------------------------------------------------------
 x_int           dw  0
 x_frac          db  0
 y_int           dw  0
@@ -4662,15 +5627,22 @@ run_frame       db  0
 camera_x        dw  0
 lives           db  START_LIVES
 
-; ---- runtime entity arrays -------------------------------------------------
+stomp_chain_table dw 100,200,400,500,800,1000,2000,4000,5000,8000
+
 enemy_x         times ENEMY_COUNT dw 0
 enemy_y         times ENEMY_COUNT dw 0
 enemy_left      times ENEMY_COUNT dw 0
 enemy_right     times ENEMY_COUNT dw 0
 enemy_dir       times ENEMY_COUNT db 0
-enemy_active    times ENEMY_COUNT db 0
+enemy_state     times ENEMY_COUNT db 0
 enemy_anim      times ENEMY_COUNT db 0
 enemy_type      times ENEMY_COUNT db 0
+enemy_timer     times ENEMY_COUNT db 0
+enemy_awake     times ENEMY_COUNT db 0
+active_enemy_cnt db 0
+tmp_w1          dw  0
+
+brick_alive     times BRICK_COUNT db 1
 
 question_x      times QUESTION_COUNT dw 0
 question_y      times QUESTION_COUNT dw 0
@@ -4689,103 +5661,96 @@ mush_active     times MUSHROOM_MAX db 0
 
 wcoin_taken     times WCOIN_COUNT db 0
 
-score_value     dw  0
-base_score_tmp  dw  0
+score_lo        dw  0
+score_hi        dw  0
+base_score_lo   dw  0
+base_score_hi   dw  0
 coin_count      dw  0
-coin_life_acc   db  0
 time_left       dw  0
-level_complete  db  0
 time_tick       db  0
 time_bonus      dw  0
 
 foot_probe_offsets db 2, 13
 
-; ---- UI & screen strings ---------------------------------------------------
+; ---- UI Strings ------------------------------------------------------------
 str_hud_score         db 'SCORE',0
-str_hud_lives         db 'LIVES',0
 str_hud_coins         db 'COINS',0
-str_hud_page          db 'PAGE',0
+str_hud_world         db 'WORLD',0
+str_world_1_1         db '1-1',0
 str_hud_time          db 'TIME',0
+str_hud_lives         db 'LIVES',0
+str_hud_health        db 'HEALTH',0
 str_x_prefix          db 'X',0
-str_slash_32          db '/32',0
 str_paused            db 'PAUSED',0
 
 str_title_main        db 'SUPER MARIO',0
 str_title_sub         db '32-PAGE RETRO EDITION',0
-str_press_enter_start db 'PRESS ENTER TO START',0
+str_menu_arrow        db '>',0
+str_menu_start        db 'START GAME',0
+str_menu_exit         db 'EXIT',0
 str_controls_bar      db 'ARROWS:MOVE  SHIFT:RUN  SPACE:JUMP',0
 
-str_you_died          db 'MARIO DOWN!',0
+str_world_banner      db 'WORLD 1-1',0
+str_lives_left_msg    db 'LIVES LEFT',0
 str_gameover_big      db 'GAME OVER',0
 str_victory_big       db 'VICTORY!',0
 str_all_32_clear      db 'ALL 32 PAGES CLEARED!',0
-
 str_lives_rem         db 'REMAINING LIVES :',0
 str_score_ach         db 'SCORE ACHIEVED  :',0
 str_coins_col         db 'COINS COLLECTED :',0
-str_page_reach        db 'PAGE REACHED    :',0
 str_base_score        db 'BASE SCORE      :',0
 str_time_bonus_lbl    db 'TIME BONUS      :',0
 str_final_score_lbl   db 'FINAL SCORE     :',0
-str_press_enter_cont  db 'PRESS ENTER TO CONTINUE',0
 str_press_enter_title db 'PRESS ENTER FOR TITLE',0
 
-; ---- Vibrant 26-color DAC Palette (6-bit R,G,B 0..63) ----------------------
+; ---- 26-color Palette ------------------------------------------------------
 palette_table:
-        db   0, 0, 0            ; 0  C_BLACK / transparent
-        db  20,40,63            ; 1  C_SKY (vivid electric Mario blue)
-        db  63, 6, 4            ; 2  C_RED (bright arcade scarlet)
-        db  63,48,36            ; 3  C_SKIN
-        db   4,22,63            ; 4  C_BLUE (rich cobalt)
-        db  38,18, 2            ; 5  C_BROWN
-        db  63,56, 4            ; 6  C_YELLOW (vivid gold)
-        db   4,46, 6            ; 7  C_GRASS (emerald green)
-        db  52,20, 4            ; 8  C_DIRT (vibrant brick terracotta)
-        db  63,63,63            ; 9  C_WHITE
-        db  26,63,18            ; 10 C_LGREEN (neon lime highlight)
-        db   2, 2, 4            ; 11 C_OUTLINE (solid near-black rim)
-        db  44,56,63            ; 12 C_CLOUD_SHADE (crisp ice cyan)
-        db   2,28, 4            ; 13 C_DGREEN (deep forest green)
-        db   0,18, 2            ; 14 C_HILL_DOT
-        db  61,35,14            ; 15 C_BRICK_LT (warm brick bevel highlight)
-        db  26, 9, 2            ; 16 C_BRICK_DK (deep brick mortar & shadow)
-        db  56,36, 0            ; 17 C_GOLD_DK (amber coin/? shadow)
-        db   4, 6,18            ; 18 C_DARK_BG (midnight navy)
-        db  44, 2, 4            ; 19 C_CRIMSON
-        db  40, 8,56            ; 20 C_PURPLE (fast creeper body)
-        db  60,14,48            ; 21 C_MAGENTA (fast creeper glow)
-        db  10,58,63            ; 22 C_CYAN (electric UI cyan)
-        db  14,32,62            ; 23 C_SKY_TOP (upper sky gradient)
-        db  36,38,42            ; 24 C_GRAY (castle stone)
-        db  20,22,26            ; 25 C_DGRAY (castle mortar & used block)
+        db   0, 0, 0
+        db  20,40,63
+        db  63, 6, 4
+        db  63,48,36
+        db   4,22,63
+        db  38,18, 2
+        db  63,56, 4
+        db   4,46, 6
+        db  52,20, 4
+        db  63,63,63
+        db  26,63,18
+        db   2, 2, 4
+        db  44,56,63
+        db   2,28, 4
+        db   0,18, 2
+        db  61,35,14
+        db  26, 9, 2
+        db  56,36, 0
+        db   4, 6,18
+        db  44, 2, 4
+        db  40, 8,56
+        db  60,14,48
+        db  10,58,63
+        db  14,32,62
+        db  36,38,42
+        db  20,22,26
 
-; ---- Sound Effects Tables (PIT divisor, duration in 30 Hz ticks) -----------
+; ---- Sound Effects & Mario Theme -------------------------------------------
 sfx_jump:
         dw  N_C5, 1, N_G5, 1, N_C6, 2, MUSIC_END_MARKER, 0
-
 sfx_coin:
         dw  N_B5, 2, N_E6, 5, MUSIC_END_MARKER, 0
-
 sfx_stomp:
         dw  N_E4, 1, N_A4, 1, MUSIC_END_MARKER, 0
-
 sfx_powerup:
         dw  N_C5, 1, N_E5, 1, N_G5, 1, N_C6, 1, N_G5, 1, N_E6, 3, MUSIC_END_MARKER, 0
-
 sfx_hurt:
         dw  N_G4, 2, N_E4, 2, N_C4, 3, MUSIC_END_MARKER, 0
-
 sfx_gameover:
         dw  N_B4, 2, N_F5, 2, N_RST, 1, N_F5, 2, N_F5, 2, N_E5, 2
         dw  N_D5, 2, N_C5, 3, N_E4, 2, N_C4, 5, MUSIC_END_MARKER, 0
-
 sfx_win:
         dw  N_G4, 2, N_C5, 2, N_E5, 2, N_G5, 2, N_C6, 2, N_E6, 4
         dw  N_G5, 2, N_C6, 6, MUSIC_END_MARKER, 0
 
-; ---- Retro Super Mario Theme (full intro + main phrase + repeat, staccato) -
 music_melody:
-        ; Intro riff: E5, E5, RST, E5, RST, C5, E5, G5, RST, G4
         dw  N_E5, DUR(2),  N_RST, 1
         dw  N_E5, DUR(2),  N_RST, DUR(2)
         dw  N_E5, DUR(2),  N_RST, DUR(2)
@@ -4794,7 +5759,6 @@ music_melody:
         dw  N_G5, DUR(4),  N_RST, DUR(4)
         dw  N_G4, DUR(4),  N_RST, DUR(4)
 
-        ; Main phrase 1
         dw  N_C5, DUR(4),  N_RST, DUR(2)
         dw  N_G4, DUR(4),  N_RST, DUR(2)
         dw  N_E4, DUR(4),  N_RST, DUR(2)
@@ -4813,7 +5777,6 @@ music_melody:
         dw  N_D5, DUR(2),  N_RST, 1
         dw  N_B4, DUR(4),  N_RST, DUR(2)
 
-        ; Repeat main phrase
         dw  N_C5, DUR(4),  N_RST, DUR(2)
         dw  N_G4, DUR(4),  N_RST, DUR(2)
         dw  N_E4, DUR(4),  N_RST, DUR(2)
@@ -4831,75 +5794,73 @@ music_melody:
         dw  N_C5, DUR(2),  N_RST, 1
         dw  N_D5, DUR(2),  N_RST, 1
         dw  N_B4, DUR(4),  N_RST, DUR(4)
-
         dw  MUSIC_END_MARKER, 0
 
-; ---- 8x8 ASCII Font Glyphs (' ' 32 .. 'Z' 90) ------------------------------
+; ---- 8x8 Font (' ' 32 .. 'Z' 90) ------------------------------------------
 font_glyphs:
-        db  000h,000h,000h,000h,000h,000h,000h,000h   ; 32 ' '
-        db  020h,020h,020h,020h,020h,000h,020h,000h   ; 33 '!'
-        db  000h,000h,000h,000h,000h,000h,000h,000h   ; 34 '"'
-        db  050h,0F8h,050h,050h,0F8h,050h,000h,000h   ; 35 '#'
-        db  020h,078h,0A0h,070h,028h,0F0h,020h,000h   ; 36 '$'
-        db  0C8h,0C8h,010h,020h,040h,098h,098h,000h   ; 37 '%'
-        db  040h,0A0h,0A0h,040h,0A8h,090h,068h,000h   ; 38 '&'
-        db  020h,020h,040h,000h,000h,000h,000h,000h   ; 39 '''
-        db  010h,020h,040h,040h,040h,020h,010h,000h   ; 40 '('
-        db  040h,020h,010h,010h,010h,020h,040h,000h   ; 41 ')'
-        db  020h,0A8h,070h,020h,070h,0A8h,020h,000h   ; 42 '*'
-        db  000h,020h,020h,0F8h,020h,020h,000h,000h   ; 43 '+'
-        db  000h,000h,000h,000h,000h,020h,040h,000h   ; 44 ','
-        db  000h,000h,000h,0F8h,000h,000h,000h,000h   ; 45 '-'
-        db  000h,000h,000h,000h,000h,060h,060h,000h   ; 46 '.'
-        db  008h,010h,020h,040h,080h,000h,000h,000h   ; 47 '/'
-        db  070h,088h,098h,0A8h,0C8h,088h,070h,000h   ; 48 '0'
-        db  020h,060h,020h,020h,020h,020h,070h,000h   ; 49 '1'
-        db  070h,088h,008h,010h,020h,040h,0F8h,000h   ; 50 '2'
-        db  070h,088h,008h,030h,008h,088h,070h,000h   ; 51 '3'
-        db  010h,030h,050h,090h,0F8h,010h,010h,000h   ; 52 '4'
-        db  0F8h,080h,0F0h,008h,008h,088h,070h,000h   ; 53 '5'
-        db  030h,040h,080h,0F0h,088h,088h,070h,000h   ; 54 '6'
-        db  0F8h,008h,010h,020h,040h,040h,040h,000h   ; 55 '7'
-        db  070h,088h,088h,070h,088h,088h,070h,000h   ; 56 '8'
-        db  070h,088h,088h,078h,008h,010h,060h,000h   ; 57 '9'
-        db  000h,060h,060h,000h,060h,060h,000h,000h   ; 58 ':'
-        db  000h,060h,060h,000h,060h,020h,040h,000h   ; 59 ';'
-        db  010h,020h,040h,080h,040h,020h,010h,000h   ; 60 '<'
-        db  000h,000h,0F8h,000h,0F8h,000h,000h,000h   ; 61 '='
-        db  040h,020h,010h,008h,010h,020h,040h,000h   ; 62 '>'
-        db  070h,088h,008h,010h,020h,000h,020h,000h   ; 63 '?'
-        db  070h,088h,0B8h,0A8h,0B8h,080h,070h,000h   ; 64 '@'
-        db  070h,088h,088h,0F8h,088h,088h,088h,000h   ; 65 'A'
-        db  0F0h,088h,088h,0F0h,088h,088h,0F0h,000h   ; 66 'B'
-        db  070h,088h,080h,080h,080h,088h,070h,000h   ; 67 'C'
-        db  0E0h,090h,088h,088h,088h,090h,0E0h,000h   ; 68 'D'
-        db  0F8h,080h,080h,0F0h,080h,080h,0F8h,000h   ; 69 'E'
-        db  0F8h,080h,080h,0F0h,080h,080h,080h,000h   ; 70 'F'
-        db  070h,088h,080h,0B8h,088h,088h,078h,000h   ; 71 'G'
-        db  088h,088h,088h,0F8h,088h,088h,088h,000h   ; 72 'H'
-        db  070h,020h,020h,020h,020h,020h,070h,000h   ; 73 'I'
-        db  038h,010h,010h,010h,090h,090h,060h,000h   ; 74 'J'
-        db  088h,090h,0A0h,0C0h,0A0h,090h,088h,000h   ; 75 'K'
-        db  080h,080h,080h,080h,080h,080h,0F8h,000h   ; 76 'L'
-        db  088h,0D8h,0A8h,0A8h,088h,088h,088h,000h   ; 77 'M'
-        db  088h,0C8h,0C8h,0A8h,098h,098h,088h,000h   ; 78 'N'
-        db  070h,088h,088h,088h,088h,088h,070h,000h   ; 79 'O'
-        db  0F0h,088h,088h,0F0h,080h,080h,080h,000h   ; 80 'P'
-        db  070h,088h,088h,088h,0A8h,090h,068h,000h   ; 81 'Q'
-        db  0F0h,088h,088h,0F0h,0A0h,090h,088h,000h   ; 82 'R'
-        db  078h,080h,080h,070h,008h,008h,0F0h,000h   ; 83 'S'
-        db  0F8h,020h,020h,020h,020h,020h,020h,000h   ; 84 'T'
-        db  088h,088h,088h,088h,088h,088h,070h,000h   ; 85 'U'
-        db  088h,088h,088h,088h,050h,050h,020h,000h   ; 86 'V'
-        db  088h,088h,088h,0A8h,0A8h,0D8h,088h,000h   ; 87 'W'
-        db  088h,088h,050h,020h,050h,088h,088h,000h   ; 88 'X'
-        db  088h,088h,050h,020h,020h,020h,020h,000h   ; 89 'Y'
-        db  0F8h,008h,010h,020h,040h,080h,0F8h,000h   ; 90 'Z'
+        db  000h,000h,000h,000h,000h,000h,000h,000h   ; ' '
+        db  020h,020h,020h,020h,020h,000h,020h,000h   ; '!'
+        db  000h,000h,000h,000h,000h,000h,000h,000h   ; '"'
+        db  050h,0F8h,050h,050h,0F8h,050h,000h,000h   ; '#'
+        db  020h,078h,0A0h,070h,028h,0F0h,020h,000h   ; '$'
+        db  0C8h,0C8h,010h,020h,040h,098h,098h,000h   ; '%'
+        db  040h,0A0h,0A0h,040h,0A8h,090h,068h,000h   ; '&'
+        db  020h,020h,040h,000h,000h,000h,000h,000h   ; '''
+        db  010h,020h,040h,040h,040h,020h,010h,000h   ; '('
+        db  040h,020h,010h,010h,010h,020h,040h,000h   ; ')'
+        db  020h,0A8h,070h,020h,070h,0A8h,020h,000h   ; '*'
+        db  000h,020h,020h,0F8h,020h,020h,000h,000h   ; '+'
+        db  000h,000h,000h,000h,000h,020h,040h,000h   ; ','
+        db  000h,000h,000h,0F8h,000h,000h,000h,000h   ; '-'
+        db  000h,000h,000h,000h,000h,060h,060h,000h   ; '.'
+        db  008h,010h,020h,040h,080h,000h,000h,000h   ; '/'
+        db  070h,088h,098h,0A8h,0C8h,088h,070h,000h   ; '0'
+        db  020h,060h,020h,020h,020h,020h,070h,000h   ; '1'
+        db  070h,088h,008h,010h,020h,040h,0F8h,000h   ; '2'
+        db  070h,088h,008h,030h,008h,088h,070h,000h   ; '3'
+        db  010h,030h,050h,090h,0F8h,010h,010h,000h   ; '4'
+        db  0F8h,080h,0F0h,008h,008h,088h,070h,000h   ; '5'
+        db  030h,040h,080h,0F0h,088h,088h,070h,000h   ; '6'
+        db  0F8h,008h,010h,020h,040h,040h,040h,000h   ; '7'
+        db  070h,088h,088h,070h,088h,088h,070h,000h   ; '8'
+        db  070h,088h,088h,078h,008h,010h,060h,000h   ; '9'
+        db  000h,060h,060h,000h,060h,060h,000h,000h   ; ':'
+        db  000h,060h,060h,000h,060h,020h,040h,000h   ; ';'
+        db  010h,020h,040h,080h,040h,020h,010h,000h   ; '<'
+        db  000h,000h,0F8h,000h,0F8h,000h,000h,000h   ; '='
+        db  040h,020h,010h,008h,010h,020h,040h,000h   ; '>'
+        db  070h,088h,008h,010h,020h,000h,020h,000h   ; '?'
+        db  070h,088h,0B8h,0A8h,0B8h,080h,070h,000h   ; '@'
+        db  070h,088h,088h,0F8h,088h,088h,088h,000h   ; 'A'
+        db  0F0h,088h,088h,0F0h,088h,088h,0F0h,000h   ; 'B'
+        db  070h,088h,080h,080h,080h,088h,070h,000h   ; 'C'
+        db  0E0h,090h,088h,088h,088h,090h,0E0h,000h   ; 'D'
+        db  0F8h,080h,080h,0F0h,080h,080h,0F8h,000h   ; 'E'
+        db  0F8h,080h,080h,0F0h,080h,080h,080h,000h   ; 'F'
+        db  070h,088h,080h,0B8h,088h,088h,078h,000h   ; 'G'
+        db  088h,088h,088h,0F8h,088h,088h,088h,000h   ; 'H'
+        db  070h,020h,020h,020h,020h,020h,070h,000h   ; 'I'
+        db  038h,010h,010h,010h,090h,090h,060h,000h   ; 'J'
+        db  088h,090h,0A0h,0C0h,0A0h,090h,088h,000h   ; 'K'
+        db  080h,080h,080h,080h,080h,080h,0F8h,000h   ; 'L'
+        db  088h,0D8h,0A8h,0A8h,088h,088h,088h,000h   ; 'M'
+        db  088h,0C8h,0C8h,0A8h,098h,098h,088h,000h   ; 'N'
+        db  070h,088h,088h,088h,088h,088h,070h,000h   ; 'O'
+        db  0F0h,088h,088h,0F0h,080h,080h,080h,000h   ; 'P'
+        db  070h,088h,088h,088h,0A8h,090h,068h,000h   ; 'Q'
+        db  0F0h,088h,088h,0F0h,0A0h,090h,088h,000h   ; 'R'
+        db  078h,080h,080h,070h,008h,008h,0F0h,000h   ; 'S'
+        db  0F8h,020h,020h,020h,020h,020h,020h,000h   ; 'T'
+        db  088h,088h,088h,088h,088h,088h,070h,000h   ; 'U'
+        db  088h,088h,088h,088h,050h,050h,020h,000h   ; 'V'
+        db  088h,088h,088h,0A8h,0A8h,0D8h,088h,000h   ; 'W'
+        db  088h,088h,050h,020h,050h,088h,088h,000h   ; 'X'
+        db  088h,088h,050h,020h,020h,020h,020h,000h   ; 'Y'
+        db  0F8h,008h,010h,020h,040h,080h,0F8h,000h   ; 'Z'
 
 ; ============================================================================
-;                       16x16 OPAQUE TILES & SPRITES
+;                       16x16 TILES & SPRITES
 ; ============================================================================
-; Ground Top Tile (green grass cap + brick texture below)
 tile_ground_top:
         db e,e,e,e,e,e,e,e,e,e,e,e,e,e,e,e
         db g,g,g,e,g,g,g,g,e,g,g,g,g,g,e,g
@@ -4918,7 +5879,6 @@ tile_ground_top:
         db o,o,o,d,o,o,o,o,o,o,o,d,o,o,o,o
         db d,d,d,d,d,d,d,d,d,d,d,d,d,d,d,d
 
-; Ground Sub-layer Brick Tile
 tile_ground_brick:
         db l,l,l,l,l,l,l,d,l,l,l,l,l,l,l,d
         db o,o,o,o,o,o,o,d,o,o,o,o,o,o,o,d
@@ -4937,26 +5897,43 @@ tile_ground_brick:
         db o,o,o,d,o,o,o,o,o,o,o,d,o,o,o,o
         db d,d,d,d,d,d,d,d,d,d,d,d,d,d,d,d
 
-; Classic Brick Wall & Bridge Tile (like Image 1)
 tile_brick_wall:
         db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
+        db k,z,z,z,z,z,z,z,z,z,z,z,z,z,q,k
+        db k,z,w,w,w,w,w,w,w,w,w,w,w,q,q,k
+        db k,z,w,z,z,z,z,z,z,z,z,z,z,q,q,k
+        db k,z,w,z,z,z,z,z,z,z,z,z,z,q,q,k
+        db k,z,w,z,z,z,z,z,z,z,z,z,z,q,q,k
+        db k,z,w,z,z,z,z,z,z,z,z,z,z,q,q,k
+        db k,z,w,z,z,z,z,z,z,z,z,z,z,q,q,k
+        db k,z,w,z,z,z,z,z,z,z,z,z,z,q,q,k
+        db k,z,w,z,z,z,z,z,z,z,z,z,z,q,q,k
+        db k,z,w,z,z,z,z,z,z,z,z,z,z,q,q,k
+        db k,z,w,z,z,z,z,z,z,z,z,z,z,q,q,k
+        db k,z,w,z,z,z,z,z,z,z,z,z,z,q,q,k
+        db k,z,q,q,q,q,q,q,q,q,q,q,q,q,q,k
+        db k,q,q,q,q,q,q,q,q,q,q,q,q,q,q,k
+        db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
+
+; Distinct red-brown staggered brick tile for breakable bricks
+tile_breakable_brick:
+        db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
         db l,l,l,l,l,l,l,k,l,l,l,l,l,l,l,k
-        db o,o,o,o,o,o,o,k,o,o,o,o,o,o,o,k
-        db o,o,o,o,o,o,o,k,o,o,o,o,o,o,o,k
-        db o,o,o,o,o,o,o,k,o,o,o,o,o,o,o,k
-        db o,o,o,o,o,o,o,k,o,o,o,o,o,o,o,k
+        db r,o,o,o,o,o,r,k,r,o,o,o,o,o,r,k
+        db r,o,o,o,o,o,r,k,r,o,o,o,o,o,r,k
+        db r,o,o,o,o,o,r,k,r,o,o,o,o,o,r,k
+        db r,o,o,o,o,o,r,k,r,o,o,o,o,o,r,k
         db d,d,d,d,d,d,d,k,d,d,d,d,d,d,d,k
         db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
         db l,l,l,k,l,l,l,l,l,l,l,k,l,l,l,l
-        db o,o,o,k,o,o,o,o,o,o,o,k,o,o,o,o
-        db o,o,o,k,o,o,o,o,o,o,o,k,o,o,o,o
-        db o,o,o,k,o,o,o,o,o,o,o,k,o,o,o,o
-        db o,o,o,k,o,o,o,o,o,o,o,k,o,o,o,o
+        db r,o,o,k,r,o,o,o,o,o,r,k,r,o,o,r
+        db r,o,o,k,r,o,o,o,o,o,r,k,r,o,o,r
+        db r,o,o,k,r,o,o,o,o,o,r,k,r,o,o,r
+        db r,o,o,k,r,o,o,o,o,o,r,k,r,o,o,r
         db d,d,d,k,d,d,d,d,d,d,d,k,d,d,d,d
         db d,d,d,k,d,d,d,d,d,d,d,k,d,d,d,d
         db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
 
-; Beveled Staircase / Ramp Brick Tile (like Image 2)
 tile_ramp_brick:
         db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
         db k,l,l,l,l,l,l,l,l,l,l,l,l,l,d,k
@@ -4975,7 +5952,6 @@ tile_ramp_brick:
         db k,d,d,d,d,d,d,d,d,d,d,d,d,d,d,k
         db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
 
-; Castle Stone Brick Tile
 tile_castle:
         db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
         db w,w,w,w,w,w,w,k,w,w,w,w,w,w,w,k
@@ -4994,7 +5970,6 @@ tile_castle:
         db q,q,q,k,q,q,q,q,q,q,q,k,q,q,q,q
         db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
 
-; Question & Used Blocks (opaque 16x16 with C_OUTLINE border)
 spr_question:
         db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
         db k,w,y,y,y,y,y,y,y,y,y,y,y,y,a,k
@@ -5031,7 +6006,6 @@ spr_used:
         db k,q,q,q,q,q,q,q,q,q,q,q,q,q,q,k
         db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
 
-; ---- Fluffy Clouds (Left, Middle, Right 16x16 pieces) ----------------------
 spr_cloud_l:
         db _,_,_,_,_,_,_,_,_,_,_,k,k,k,k,k
         db _,_,_,_,_,_,_,_,_,k,k,w,w,w,w,w
@@ -5086,7 +6060,6 @@ spr_cloud_r:
         db k,k,k,k,k,k,k,k,k,k,k,_,_,_,_,_
         db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
 
-; ---- Green Bushes (Left, Middle, Right 16x16 pieces) -----------------------
 spr_bush_l:
         db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
         db _,_,_,_,_,_,_,_,_,_,_,_,_,_,k,k
@@ -5141,7 +6114,6 @@ spr_bush_r:
         db g,g,g,g,g,g,g,g,g,g,g,g,g,g,g,k
         db k,k,k,k,k,k,k,k,k,k,k,k,k,k,k,k
 
-; ---- Animated Goombas (Type 0) & Fast Dark Creepers (Type 1) -------------
 spr_goomba_1:
         db _,_,_,_,_,k,k,k,k,k,k,_,_,_,_,_
         db _,_,_,_,k,n,n,n,n,n,n,k,_,_,_,_
@@ -5177,6 +6149,24 @@ spr_goomba_2:
         db _,_,_,_,_,k,s,s,s,s,k,k,k,k,k,_
         db _,_,_,_,_,_,_,_,_,k,n,n,n,n,n,k
         db _,_,_,_,_,_,_,_,_,_,k,k,k,k,k,_
+
+spr_goomba_flat:
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,k,k,k,k,k,k,k,k,k,k,k,k,_,_
+        db _,k,n,n,w,k,n,n,n,n,k,w,n,n,k,_
+        db k,n,n,n,n,n,n,n,n,n,n,n,n,n,n,k
+        db _,k,k,s,s,s,s,s,s,s,s,s,s,k,k,_
+        db _,k,n,n,k,_,_,_,_,_,_,k,n,n,k,_
+        db _,_,k,k,_,_,_,_,_,_,_,_,k,k,_,_
 
 spr_creeper_1:
         db _,_,_,_,k,_,k,k,k,k,_,k,_,_,_,_
@@ -5214,7 +6204,44 @@ spr_creeper_2:
         db _,_,_,_,_,_,_,_,_,k,m,m,m,m,m,k
         db _,_,_,_,_,_,_,_,_,_,k,k,k,k,k,_
 
-; ---- Heart, Mushroom & Coin Sprites ----------------------------------------
+; Original 16x16 Koopa Troopa sprite (faces right; mirrored for left)
+spr_koopa:
+        db _,_,_,_,_,_,_,_,k,k,k,k,_,_,_,_
+        db _,_,_,_,_,_,_,k,y,y,y,y,k,_,_,_
+        db _,_,_,_,_,_,_,k,y,w,k,y,k,_,_,_
+        db _,_,_,_,_,_,_,k,y,y,y,y,k,_,_,_
+        db _,_,_,_,k,k,k,k,y,y,k,k,_,_,_,_
+        db _,_,_,k,g,g,e,e,k,y,k,_,_,_,_,_
+        db _,_,k,g,e,e,g,g,g,k,_,_,_,_,_,_
+        db _,k,g,e,g,g,e,g,g,g,k,_,_,_,_,_
+        db _,k,g,g,g,e,g,g,g,w,k,_,_,_,_,_
+        db _,k,w,w,w,w,w,w,w,w,k,_,_,_,_,_
+        db _,_,k,y,y,w,w,y,y,k,_,_,_,_,_,_
+        db _,_,k,y,y,y,y,y,y,k,_,_,_,_,_,_
+        db _,_,_,k,y,y,_,k,y,k,_,_,_,_,_,_
+        db _,_,_,k,y,y,k,_,k,y,y,k,_,_,_,_
+        db _,_,k,n,n,n,k,_,k,n,n,n,k,_,_,_
+        db _,_,k,k,k,k,k,_,k,k,k,k,k,_,_,_
+
+; Original 16x16 Koopa Shell sprite
+spr_shell:
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,k,k,k,k,k,k,_,_,_,_,_
+        db _,_,_,k,k,g,e,e,g,g,g,k,k,_,_,_
+        db _,_,k,g,e,e,g,g,e,e,g,g,g,k,_,_
+        db _,k,g,e,g,g,g,g,g,g,g,g,g,g,k,_
+        db _,k,g,g,g,g,e,g,g,e,g,g,g,g,k,_
+        db k,w,w,g,g,g,g,g,g,g,g,g,g,w,w,k
+        db k,w,k,w,w,w,w,w,w,w,w,w,w,k,w,k
+        db k,w,w,w,w,w,w,w,w,w,w,w,w,w,w,k
+        db _,k,w,w,w,w,w,w,w,w,w,w,w,w,k,_
+        db _,_,k,k,w,w,w,w,w,w,w,w,k,k,_,_
+        db _,_,_,_,k,k,k,k,k,k,k,k,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+
 spr_heart:
         db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
         db _,_,_,k,k,k,_,_,_,k,k,k,_,_,_,_
@@ -5227,6 +6254,24 @@ spr_heart:
         db _,_,_,_,k,r,r,r,r,r,k,_,_,_,_,_
         db _,_,_,_,_,k,r,r,r,k,_,_,_,_,_,_
         db _,_,_,_,_,_,k,r,k,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,k,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+
+spr_heart_empty:
+        db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
+        db _,_,_,k,k,k,_,_,_,k,k,k,_,_,_,_
+        db _,_,k,q,q,q,k,_,k,q,q,q,k,_,_,_
+        db _,k,q,q,q,q,q,k,q,q,q,q,q,k,_,_
+        db _,k,q,q,q,q,q,q,q,q,q,q,q,k,_,_
+        db _,k,q,q,q,q,q,q,q,q,q,q,q,k,_,_
+        db _,_,k,q,q,q,q,q,q,q,q,q,k,_,_,_
+        db _,_,_,k,q,q,q,q,q,q,q,k,_,_,_,_
+        db _,_,_,_,k,q,q,q,q,q,k,_,_,_,_,_
+        db _,_,_,_,_,k,q,q,q,k,_,_,_,_,_,_
+        db _,_,_,_,_,_,k,q,k,_,_,_,_,_,_,_
         db _,_,_,_,_,_,_,k,_,_,_,_,_,_,_,_
         db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
         db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
@@ -5269,7 +6314,6 @@ spr_coin:
         db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
         db _,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_
 
-; ---- Mario Sprites (Small 16x16 & Super 16x32) ----------------------------
 sprite_table:
         dw  spr_small_stand, spr_small_run, spr_small_jump
         dw  spr_super_stand, spr_super_run, spr_super_jump
@@ -5501,6 +6545,13 @@ ramp_steps:
 ramp_dir:
         db  1,0,1,0,1,0,1,0,1,1,0,1,0,1,0,1
 
+brick_x:
+        dw  160,192,208,624,640,656,1456,1472,1504,1968,2008,2024,2624,2640,2672
+        dw  3584,3616,3632,4544,4560,4592,6544,6560,6592,8832,8848,8880,9824,9840,9872
+brick_y:
+        dw  96,96,96,96,96,96,96,96,96,80,80,80,80,80,80
+        dw  96,96,96,80,80,80,80,80,80,96,96,96,80,80,80
+
 question_start_x:
         dw  176,416,1184,1488,1992,2368,2656,3280,3600,4000,4416,4576,4992,5664,5856,6352
         dw  6576,6928,7136,7792,8208,8864,9056,9456,9856
@@ -5535,10 +6586,11 @@ enemy_start_right:
         dw  5744,5880,5976,6064,6128,6272,6496,6608,6712,6880,6944,7036,7136,7232,7352,7168
         dw  7408,7552,7672,7944,7992,7808,8112,8216,8256,8368,8632,8720,8784,8896,8952,8992
         dw  9088,9184,9272,9328,9476,9548,9584,9504,9776,9868,9912
+; Types: 0=Goomba, 1=Dark Creeper, 2=Koopa Troopa (8 Koopas spread across level)
 enemy_start_type:
-        db  0,0,0,0,0,0,0,0,0,0,1,0,0,1,0,0,1,1,1,0
-        db  1,0,1,0,1,0,1,1,0,1,1,1,0,0,1,1,0,1,1,1
-        db  0,1,0,1,1,1,0,0,1,1,1,1,1,0,1,1,0,1,1,1
+        db  0,0,0,2,0,0,0,0,0,2,1,0,0,1,0,0,2,1,1,0
+        db  1,0,2,0,1,0,1,1,0,2,1,1,0,0,1,1,0,2,1,1
+        db  0,1,0,2,1,1,0,0,1,1,1,2,1,0,1,1,0,1,1,1
         db  1,1,0,0,1,1,1,1,1,1,1,1,1,1,1
 
 wcoin_x:
