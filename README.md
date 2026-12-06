@@ -1,8 +1,7 @@
 # Super Mario Bros (16-bit x86 NASM DOS Engine)
 
 **Course:** EL-2003 Computer Organization and Assembly Language (BCS Fall 2026)  
-**Institution:** National University of Computer and Emerging Sciences (FAST-NUCES), Chiniot-Faisalabad Campus  
-**Section:** BCS-A | **Lab Instructor:** Nayab Ayesha  
+**Institution:** National University of Computer and Emerging Sciences (FAST-NUCES), Chiniot-Faisalabad Campus   
 **Team Members:**
 - Muhammad Ans Rizwan (`24F-0779`) - Foundation, Video Mode, Graphics Buffer, Physics, and Scenery Modules
 - Hassan Irfan (`24F-0782`) - Keyboard/Timer Interrupts, Collision Engine, and Audio Modules
@@ -34,17 +33,11 @@ A 16-bit DOS `.COM` platformer written in pure NASM assembly (`BITS 16`, `CPU 18
 - **DOSBox** (or MS-DOS / FreeDOS compatible environment)
 
 ### Commands
-```bat
-build.bat
-```
-Or manually:
-```bat
-nasm -f bin mario.asm -o MARIO.COM
-```
-Then inside DOSBox:
+Inside DOSBox:
 ```text
-mount c C:\path\to\mario2
+mount c D:\University\Semester4\COAL\Project\COAL_SUPERMARIO_PROJECT
 c:
+nasm -f bin supermario.asm -o MARIO.COM
 MARIO.COM
 ```
 
@@ -94,11 +87,46 @@ This engine uses `8.8` fixed-point kinematics tuned for `30 Hz` frame pacing (`1
 
 ---
 
+## Screenshots
+
+| Title Screen | Gameplay HUD & Question Block |
+|---|---|
+| ![Title Screen](docs/01_title_screen.png) | ![Gameplay HUD and Question Block](docs/03_gameplay_hud_question_coin.png) |
+
+| Drifting Clouds on Title | Mushroom Power-Up |
+|---|---|
+| ![Drifting Clouds on Title](docs/02_title_drifting_clouds.png) | ![Mushroom Power-Up](docs/04_mushroom_powerup_spawn.png) |
+
+| Super Mario & Flattened Goomba | Breakable Bricks |
+|---|---|
+| ![Super Mario and Flattened Goomba](docs/05_super_mario_flattened_goomba.png) | ![Breakable Bricks](docs/06_super_mario_brick_hit.png) |
+
+| Breakable Brick Destroyed (+50) | Koopa Troopa |
+|---|---|
+| ![Breakable Brick Destroyed](docs/07_breakable_brick_destroyed.png) | ![Koopa Troopa](docs/15_koopa_troopa_and_platforms.png) |
+
+| Koopa Shell & Coins | Multi-Stomp Chain |
+|---|---|
+| ![Koopa Shell and Coins](docs/13_koopa_shell_and_coins.png) | ![Multi-Stomp Chain](docs/14_stomp_chain_flattened_goombas.png) |
+
+| Pause Screen | Timer Timeout (`000`) |
+|---|---|
+| ![Pause Screen](docs/12_pause_screen.png) | ![Timer Timeout](docs/11_timer_timeout_zero.png) |
+
+| Death Animation | Life-Lost Screen (`WORLD 1-1`) |
+|---|---|
+| ![Death Animation](docs/09_small_mario_death_animation.png) | ![Life-Lost Screen](docs/10_life_lost_screen.png) |
+
+| Game Over Screen |
+|---|
+| ![Game Over Screen](docs/08_game_over_screen.png) |
+
+---
+
 ## Directory Contents
 
-- `mario.asm` - Complete manual-compliant 16-bit NASM source code
-- `build.bat` - Windows/DOS build script (`nasm -f bin mario.asm -o MARIO.COM`)
-- `CHANGES.md` - Detailed change log mapping original code to COAL EL-2003 project rules
-- `TEST_RESULTS.md` - Static verification output and manual §7.7 checklist status
+- `supermario.asm` - Complete manual-compliant 16-bit NASM source code
+- `MARIO.COM` - Assembled 16-bit DOS executable
+- `nasm.exe` / `AFD.EXE` - NASM assembler and debugger
 - `COAL_Project_BCS_A_24F-0779_24F-0782_24F-0785.docx` - Final formatted course project report
-- `docs/` - Reserved for captured DOSBox screenshots
+- `docs/` - DOSBox gameplay screenshots displayed above
